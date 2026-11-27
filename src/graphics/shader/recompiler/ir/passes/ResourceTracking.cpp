@@ -14,6 +14,7 @@
 #include <map>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <tuple>
 #include <unordered_map>
@@ -710,9 +711,50 @@ private:
 			return block.start_pc <= use_pc && use_pc < block.end_pc;
 		});
 		if (use == m_native_cfg.blocks.end()) return value;
-		struct Position { uint32_t block; uint32_t before; };
-		std::vector<Position> positions {{use->id, use_pc}};
-		std::vector<bool> reached(m_native_cfg.blocks.size());
+		// The walk follows a scalar register, or one lane of a VGPR while the register is spilled
+		// there: compilers park live descriptor words in lanes around code that reuses the SGPRs.
+		// The structured CFG merges such paths, so only the native walk sees that every path
+		// reloads the word before the use.
+		struct Position { uint32_t block; uint32_t before; uint32_t reg; uint32_t lane; };
+		constexpr uint32_t NoLane = UINT32_MAX;
+		const uint32_t lane_mask = m_program.wave_size == 32u ? 31u : 63u;
+		const auto constant_lane = [&](const Decoder::Operand& operand) {
+			return operand.kind == Decoder::OperandKind::IntegerInlineConstant ||
+			               operand.kind == Decoder::OperandKind::LiteralConstant
+			           ? operand.value & lane_mask : NoLane;
+		};
+		const auto writes_vector = [](const Decoder::Instruction& inst, uint32_t vector) {
+			const bool memory_family =
+			    inst.family == Decoder::Family::MUBUF || inst.family == Decoder::Family::MTBUF ||
+			    inst.family == Decoder::Family::FLAT || inst.family == Decoder::Family::DS ||
+			    inst.family == Decoder::Family::MIMG;
+			uint32_t count = 1u;
+			if (memory_family) {
+				count = std::max({inst.data_dwords, static_cast<uint32_t>(std::popcount(inst.dmask)),
+				                  1u});
+			}
+			switch (inst.opcode) {
+				case Decoder::Opcode::V_CVT_F64_I32:
+				case Decoder::Opcode::V_CVT_F64_F32:
+				case Decoder::Opcode::V_CVT_F64_U32:
+				case Decoder::Opcode::V_FMA_F64:
+				case Decoder::Opcode::V_ADD_F64:
+				case Decoder::Opcode::V_MIN_F64:
+				case Decoder::Opcode::V_MAX_F64:
+				case Decoder::Opcode::V_MUL_F64:
+				case Decoder::Opcode::V_RCP_F64:
+				case Decoder::Opcode::V_TRUNC_F64:
+				case Decoder::Opcode::V_CEIL_F64:
+				case Decoder::Opcode::V_FLOOR_F64:
+				case Decoder::Opcode::V_FRACT_F64: count = 2u; break;
+				default: break;
+			}
+			return (inst.dst.kind == Decoder::OperandKind::Vgpr && vector >= inst.dst.reg &&
+			        vector - inst.dst.reg < count) ||
+			       (inst.dst2.kind == Decoder::OperandKind::Vgpr && inst.dst2.reg == vector);
+		};
+		std::vector<Position> positions {{use->id, use_pc, reg, NoLane}};
+		std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> reached;
 		Value selected;
 		uint32_t selected_pc = UINT32_MAX;
 		const auto select = [&](uint32_t pc) {
@@ -734,25 +776,73 @@ private:
 			positions.pop_back();
 			const auto& block = m_native_cfg.blocks[position.block];
 			// A backedge may revisit the use block after a write later than the original use.
-			if (position.before == block.end_pc) {
-				if (reached[block.id]) continue;
-				reached[block.id] = true;
+			// A spill reloaded inside a loop leads back to its own write.
+			if (!reached.emplace(block.id, position.before, position.reg, position.lane).second) {
+				continue;
+			}
+			const auto native_begin = std::ranges::lower_bound(
+			    m_decoded.instructions, block.start_pc, {}, &Decoder::Instruction::pc);
+			auto native = std::ranges::lower_bound(m_decoded.instructions, position.before, {},
+			                                       &Decoder::Instruction::pc);
+			bool found = false;
+			if (position.lane != NoLane) {
+				// The lane keeps its word until a V_WRITELANE_B32 to it; any other write to the
+				// register ends the walk.
+				while (native != native_begin) {
+					--native;
+					if (!writes_vector(*native, position.reg)) continue;
+					if (native->opcode != Decoder::Opcode::V_WRITELANE_B32 ||
+					    native->dst.reg != position.reg || constant_lane(native->src1) == NoLane)
+						return value;
+					if (constant_lane(native->src1) != position.lane) continue;
+					if (native->src0.kind != Decoder::OperandKind::Sgpr) return value;
+					positions.push_back({block.id, native->pc, native->src0.reg, NoLane});
+					found = true;
+					break;
+				}
+				if (found) continue;
+				if (block.id == m_native_cfg.entry_block) return value;
+				for (const auto pred: block.predecessors)
+					positions.push_back(
+					    {pred, m_native_cfg.blocks[pred].end_pc, position.reg, position.lane});
+				continue;
 			}
 			auto write = std::ranges::lower_bound(m_scalar_writes, position.before, {},
 			                                    &Program::ScalarWrite::pc);
-			bool found = false;
 			while (write != m_scalar_writes.begin()) {
 				--write;
 				if (write->pc < block.start_pc) break;
-				if (RegIndex(write->reg) != reg) continue;
-				if (!select(write->pc)) return value;
+				if (RegIndex(write->reg) != position.reg) continue;
+				const auto reload = std::ranges::lower_bound(m_decoded.instructions, write->pc, {},
+				                                            &Decoder::Instruction::pc);
+				if (reload != m_decoded.instructions.end() && reload->pc == write->pc &&
+				    reload->opcode == Decoder::Opcode::V_READLANE_B32 &&
+				    reload->src0.kind == Decoder::OperandKind::Vgpr &&
+				    reload->dst.kind == Decoder::OperandKind::Sgpr &&
+				    reload->dst.reg == position.reg && constant_lane(reload->src1) != NoLane) {
+					positions.push_back(
+					    {block.id, write->pc, reload->src0.reg, constant_lane(reload->src1)});
+				} else if (position.reg != reg || !select(write->pc)) {
+					// source_at matches candidates against the handle's own register.
+					if (position.reg == reg) return value;
+					const auto source = write->value.Resolve();
+					if (!source.IsImmediate() || source.GetType() != Type::U32) return value;
+					if (std::ranges::count(m_scalar_writes, write->pc,
+					                       &Program::ScalarWrite::pc) != 1) return value;
+					if (!selected.IsEmpty() && !EquivalentValue(m_program, selected, source))
+						return value;
+					selected    = source;
+					selected_pc = write->pc;
+				}
 				found = true;
 				break;
 			}
 			if (found) continue;
-			if (block.id == m_native_cfg.entry_block && !select(UINT32_MAX)) return value;
+			if (block.id == m_native_cfg.entry_block &&
+			    (position.reg != reg || !select(UINT32_MAX))) return value;
 			for (const auto pred: block.predecessors)
-				positions.push_back({pred, m_native_cfg.blocks[pred].end_pc});
+				positions.push_back(
+				    {pred, m_native_cfg.blocks[pred].end_pc, position.reg, NoLane});
 		}
 		return selected.IsEmpty() ? value : selected;
 	}
