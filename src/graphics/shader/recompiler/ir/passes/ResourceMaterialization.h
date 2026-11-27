@@ -30,6 +30,7 @@ struct ResourceSpecialization {
 		uint32_t                      indirect_root              = ImageResource::NoIndirectImage;
 		uint32_t                      indirect_mapping_offset    = 0;
 		uint32_t                      indirect_search_iterations = 0;
+		uint32_t                      narrow_atomic_bits         = 0;
 		bool                          cube                       = false;
 		bool                          skip_degamma               = false;
 		bool                          fmask                      = false;

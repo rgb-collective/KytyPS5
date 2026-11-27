@@ -116,7 +116,7 @@ uint32_t ImageType(EmitterState& state, const IR::ImageResource& image) {
 		EXIT_IF(image.numeric_class == Prospero::TextureNumericClass::Sint ||
 		        image.numeric_class == Prospero::TextureNumericClass::Unsupported);
 		sampled = 2;
-		if (image.atomic) {
+		if (IR::HostAtomicImage(image)) {
 			EXIT_IF(image.numeric_class != Prospero::TextureNumericClass::Uint);
 			format = image.atomic64 ? spv::ImageFormatR64ui : spv::ImageFormatR32ui;
 			if (image.atomic64) {
@@ -230,7 +230,7 @@ void EmitStorageImageWrite(EmitterState& state, uint32_t resource, uint32_t mip_
                            uint32_t texel, uint32_t array_index, uint32_t sample) {
 	const auto& image = state.program.info.images.at(resource);
 	EXIT_IF(image.resource_class != IR::ImageResourceClass::Storage);
-	if (!image.atomic) {
+	if (!IR::HostAtomicImage(image)) {
 		state.builder.RequireCapability(spv::CapabilityStorageImageWriteWithoutFormat);
 	}
 	const auto EmitWrite = [&](uint32_t mip) {

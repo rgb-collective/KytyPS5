@@ -153,6 +153,8 @@ struct ImageResource {
 	bool                          written           = false;
 	bool                          atomic            = false;
 	bool                          atomic64          = false;
+	// 8 or 16 for an atomic image of that texel width, which the shader updates without atomicity.
+	uint32_t                      narrow_atomic_bits = 0;
 	bool                          unfiltered_access_only = true;
 	bool                          sample_access_only     = true; // Every use is a sample.
 	bool                          depth_compare     = false;
@@ -167,6 +169,19 @@ struct ImageResource {
 
 	bool operator==(const ImageResource& other) const = default;
 };
+
+// Hosts have atomics only on 32 and 64-bit texels. Narrower integer images bind as plain unsigned
+// storage and the shader reads, updates and writes the texel, so concurrent updates can be lost.
+[[nodiscard]] constexpr uint32_t NarrowAtomicImageBits(Prospero::BufferFormat format) {
+	using F = Prospero::BufferFormat;
+	if (format == F::k8UInt || format == F::k8SInt) return 8u;
+	if (format == F::k16UInt || format == F::k16SInt) return 16u;
+	return 0u;
+}
+
+[[nodiscard]] constexpr bool HostAtomicImage(const ImageResource& image) {
+	return image.atomic && image.narrow_atomic_bits == 0u;
+}
 
 [[nodiscard]] constexpr bool IsSupportedAtomicImageFormat(Prospero::BufferFormat format, bool wide) {
 	using F = Prospero::BufferFormat;
@@ -459,7 +474,7 @@ DescriptorBindingForImage(const ImageResource& image) {
 			return std::nullopt;
 		}
 	} else if (image.resource_class == ImageResourceClass::Storage) {
-		if (image.atomic) {
+		if (HostAtomicImage(image)) {
 			if (image.numeric_class != Prospero::TextureNumericClass::Uint) {
 				return std::nullopt;
 			}

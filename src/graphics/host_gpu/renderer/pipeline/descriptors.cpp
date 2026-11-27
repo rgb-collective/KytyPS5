@@ -307,7 +307,9 @@ void ValidateStorageTexture(const ShaderRecompiler::IR::ImageResource& resource,
 	const auto numeric_class =
 	    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
 	const bool format_ok = resource.atomic
-	    ? ShaderRecompiler::IR::IsSupportedAtomicImageFormat(format, resource.atomic64)
+	    ? (resource.narrow_atomic_bits != 0u
+	           ? ShaderRecompiler::IR::NarrowAtomicImageBits(format) == resource.narrow_atomic_bits
+	           : ShaderRecompiler::IR::IsSupportedAtomicImageFormat(format, resource.atomic64))
 	    : raw_sint_storage || (numeric_class != Prospero::TextureNumericClass::Unsupported &&
 	                           numeric_class != Prospero::TextureNumericClass::Sint &&
 	                           uint_resource == (numeric_class == Prospero::TextureNumericClass::Uint));
@@ -355,6 +357,8 @@ static vk::Format SampledViewFormat(const GraphicContext& graphics, Prospero::Bu
 static vk::Format StorageViewFormat(const ShaderRecompiler::IR::ImageResource& resource,
                                     Prospero::BufferFormat format, vk::Format pixel_format) {
 	if (resource.atomic64) return vk::Format::eR64Uint;
+	if (resource.narrow_atomic_bits == 8u) return vk::Format::eR8Uint;
+	if (resource.narrow_atomic_bits == 16u) return vk::Format::eR16Uint;
 	if (resource.atomic) return vk::Format::eR32Uint;
 	const auto raw_sint_format = ShaderRecompiler::IR::RawSignedStorageFormat(resource, format);
 	if (raw_sint_format != Prospero::BufferFormat::kInvalid) return VulkanFormat(raw_sint_format);

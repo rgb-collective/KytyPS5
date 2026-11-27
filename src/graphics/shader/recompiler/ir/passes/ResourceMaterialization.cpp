@@ -994,7 +994,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		image.cube      = DescriptorIsCube(descriptor);
 		const auto format =
 		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
-		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64)) {
+		image.narrow_atomic_bits =
+		    base.atomic && !base.atomic64 ? NarrowAtomicImageBits(format) : 0u;
+		if (base.atomic && image.narrow_atomic_bits == 0u &&
+		    !IsSupportedAtomicImageFormat(format, base.atomic64)) {
 			return SpecializationFail(
 			    fmt::format("atomic image descriptor {} uses unsupported format {}", i,
 			                static_cast<uint32_t>(format)));
@@ -1183,6 +1186,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			if ((!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
 			     !unfiltered_coordinates && !prefix_coordinates) ||
 			    image.conversion_format != image_class.conversion_format ||
+			    image.narrow_atomic_bits != image_class.narrow_atomic_bits ||
 			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
 				return SpecializationFail(
 				    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
@@ -1769,6 +1773,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		    .indirect_root = image.indirect_root,
 		    .indirect_mapping_offset = image.indirect_mapping_offset,
 		    .indirect_search_iterations = image.indirect_search_iterations,
+		    .narrow_atomic_bits = image.narrow_atomic_bits,
 		    .cube = image.cube,
 		};
 		const auto* source = Source(program, image.source);
@@ -1930,6 +1935,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		image.dimension                  = source.dimension;
 		image.mip_count                  = source.mip_count;
 		image.conversion_format          = source.conversion_format;
+		image.narrow_atomic_bits         = source.narrow_atomic_bits;
 		image.shader_swizzle             = source.shader_swizzle;
 		image.srgb_decode                = source.srgb_decode;
 		image.indirect_root              = source.indirect_root;

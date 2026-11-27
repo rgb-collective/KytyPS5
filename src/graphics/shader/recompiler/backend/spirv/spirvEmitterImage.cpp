@@ -1130,6 +1130,80 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		ctx.Define(inst, EmitImageResult(ctx, inst, EmitSample));
 		return;
 	}
+	if (image_info.access == IR::ImageAccess::Atomic && image.narrow_atomic_bits != 0u) {
+		// No host has atomics on 8 or 16-bit texels: read, update and write the texel instead.
+		const auto bits = image.narrow_atomic_bits;
+		const auto u32  = TypeU32(state);
+		ctx.Define(inst, EmitValueOrDefaultIfCondition(
+		                     state, ctx.Arg(inst, inst.NumArgs() - 1), u32, ConstantU32(state, 0), [&]() {
+			const auto mask  = ConstantU32(state, (1u << bits) - 1u);
+			const auto coord = CoordU32(ctx, mem, *address, image.dimension);
+			state.builder.RequireCapability(spv::CapabilityStorageImageReadWithoutFormat);
+			const auto texel = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpImageRead, TypeU32Vector(state, 4), texel,
+			                          LoadImageDescriptor(state, mem.resource), coord);
+			const auto raw = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, u32, raw, texel, 0u);
+			const auto old     = Binary(state, spv::OpBitwiseAnd, u32, raw, mask);
+			const auto operand = ctx.Arg(inst, 2);
+			const auto extend  = [&](uint32_t value) {
+				const auto result = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpBitFieldSExtract, u32, result, value,
+				                          ConstantU32(state, 0), ConstantU32(state, bits));
+				return result;
+			};
+			const auto pick = [&](spv::Op compare, uint32_t lhs, uint32_t rhs) {
+				return Select(state, u32, Binary(state, compare, TypeBool(state), lhs, rhs),
+				              operand, old);
+			};
+			uint32_t next = 0;
+			switch (op) {
+				case IR::ValueOpcode::ImageAtomicSwap32: next = operand; break;
+				case IR::ValueOpcode::ImageAtomicCompareSwap32:
+					// The comparator follows the value, as in EmitAtomicOperation.
+					next = Select(state, u32,
+					              Binary(state, spv::OpIEqual, TypeBool(state), old,
+					                     Binary(state, spv::OpBitwiseAnd, u32, ctx.Arg(inst, 3), mask)),
+					              operand, old);
+					break;
+				case IR::ValueOpcode::ImageAtomicIAdd32:
+					next = Binary(state, spv::OpIAdd, u32, old, operand);
+					break;
+				case IR::ValueOpcode::ImageAtomicAnd32:
+					next = Binary(state, spv::OpBitwiseAnd, u32, old, operand);
+					break;
+				case IR::ValueOpcode::ImageAtomicOr32:
+					next = Binary(state, spv::OpBitwiseOr, u32, old, operand);
+					break;
+				case IR::ValueOpcode::ImageAtomicXor32:
+					next = Binary(state, spv::OpBitwiseXor, u32, old, operand);
+					break;
+				case IR::ValueOpcode::ImageAtomicUMin32:
+					next = pick(spv::OpULessThan, Binary(state, spv::OpBitwiseAnd, u32, operand, mask),
+					            old);
+					break;
+				case IR::ValueOpcode::ImageAtomicUMax32:
+					next = pick(spv::OpUGreaterThan,
+					            Binary(state, spv::OpBitwiseAnd, u32, operand, mask), old);
+					break;
+				case IR::ValueOpcode::ImageAtomicSMin32:
+					next = pick(spv::OpSLessThan, extend(operand), extend(old));
+					break;
+				case IR::ValueOpcode::ImageAtomicSMax32:
+					next = pick(spv::OpSGreaterThan, extend(operand), extend(old));
+					break;
+				default: ctx.Fail(inst, "has no emulation on a narrow atomic image");
+			}
+			const auto stored = Binary(state, spv::OpBitwiseAnd, u32, next, mask);
+			const auto zero   = ConstantU32(state, 0);
+			const auto value  = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), value,
+			                          stored, zero, zero, zero);
+			EmitStorageImageWrite(state, mem.resource, 0u, coord, value, 0u, 0u);
+			return old;
+		}));
+		return;
+	}
 	if (image_info.access == IR::ImageAccess::Atomic) {
 		const auto dimension = image.dimension;
 		const auto result_type = TypeId(state, inst.GetType());

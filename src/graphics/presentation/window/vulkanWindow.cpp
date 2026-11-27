@@ -574,6 +574,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.depthClamp  = VK_TRUE;
 #endif
 	device_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+	// Narrow atomic images are read back through their unformatted storage binding.
+	device_features.shaderStorageImageReadWithoutFormat =
+	    supported2.features.shaderStorageImageReadWithoutFormat;
 	device_features.shaderStorageImageMultisample =
 	    supported2.features.shaderStorageImageMultisample;
 	device_features.shaderImageGatherExtended            = VK_TRUE;
