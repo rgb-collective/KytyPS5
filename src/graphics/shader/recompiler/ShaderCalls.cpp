@@ -162,9 +162,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		site.address = address;
 	}
 	const auto query_reads = reads.size();
-	if (source.linked) {
-		auto& linked = *source.linked;
-		bool unchanged = true;
+	// Whether the callees now selected hold the code this link was built from.
+	const auto matches = [&](ShaderSource::Linked& linked) {
 		for (size_t i = 0; i < source.calls.size(); ++i) {
 			const auto& function = linked.functions[i];
 			const auto expected = std::span(linked.code).subspan(function.offset, function.size);
@@ -173,18 +172,28 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			if (previous != preceding.end()) {
 				const auto& observed = linked.functions[previous - preceding.begin()];
 				if (std::ranges::equal(expected, std::span(linked.code).subspan(observed.offset, observed.size))) continue;
-				unchanged = false;
-				break;
+				reads.resize(query_reads);
+				return false;
 			}
 			linked.observed_function.resize(function.size);
 			if (!read_code(source.calls[i].address, linked.observed_function) ||
 			    !std::ranges::equal(expected, linked.observed_function)) {
-				unchanged = false;
-				break;
+				reads.resize(query_reads);
+				return false;
 			}
 		}
-		if (unchanged) return linked.decoded;
-		reads.resize(query_reads);
+		return true;
+	};
+	if (source.linked) {
+		if (matches(*source.linked)) return source.linked->decoded;
+		// Guests alternate one caller between a few callee sets; relinking and retranslating on
+		// every switch costs far more than keeping each link.
+		for (auto& parked: source.parked) {
+			if (matches(parked)) {
+				std::swap(*source.linked, parked);
+				return source.linked->decoded;
+			}
+		}
 	}
 	ShaderSource::Linked linked {.code = source.code, .decoded = source.decoded};
 	const auto& last = source.decoded.instructions.back();
@@ -261,8 +270,9 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 	linked.observed_function.resize(std::ranges::max_element(linked.functions, {},
 	    &ShaderSource::Linked::Function::size)->size);
 
+	if (source.linked) source.parked.push_back(std::move(*source.linked));
+	linked.id = ++source.revision;
 	source.linked = std::move(linked);
-	++source.revision;
 	return source.linked->decoded;
 }
 

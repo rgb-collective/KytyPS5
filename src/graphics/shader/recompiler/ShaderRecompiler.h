@@ -56,6 +56,7 @@ struct ShaderSource {
 		Decoder::Program decoded;
 		std::vector<Function> functions;
 		std::vector<uint32_t> observed_function;
+		uint64_t id = 0; // The source revision that linked it.
 	};
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;
@@ -64,6 +65,8 @@ struct ShaderSource {
 	uint32_t unsupported_call_pc = UINT32_MAX;
 	uint32_t wave_size = 64;
 	std::optional<Linked> linked;
+	// Earlier links, oldest first. A dispatch that selects their callees again reuses them.
+	std::vector<Linked> parked;
 	uint64_t revision = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> reads;
 };

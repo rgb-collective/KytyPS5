@@ -204,11 +204,39 @@ std::span<const uint32_t> PipelineCache::Program::FunctionCode() const {
 	    : std::span<const uint32_t>{};
 }
 
-bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime) {
-	const auto revision = call_source->revision;
+PipelineCache::Program::Link PipelineCache::Program::RefreshCallSource(
+    const ShaderRecompiler::IR::SrtRuntime& runtime) {
+	// Links kept per program; the least recently used one goes first.
+	constexpr size_t MaxParkedLinks = 32;
+	const auto previous = call_source->linked->id;
 	ShaderRecompiler::RefreshShaderSource(*call_source, runtime);
+	const auto current = call_source->linked->id;
+	auto       link    = Link::Unchanged;
+	if (current != previous) {
+		// The plan describes the translated link, so it follows its link in and out.
+		parked_plans.insert_or_assign(previous, std::move(resource_plan));
+		if (const auto parked = parked_plans.find(current); parked != parked_plans.end()) {
+			resource_plan = std::move(parked->second);
+			parked_plans.erase(parked);
+			link = Link::Reused;
+		} else {
+			resource_plan = {};
+			link          = Link::New;
+		}
+		auto& links = call_source->parked;
+		// The link just parked took the place of the reused one, or went to the back.
+		if (const auto it = std::ranges::find(links, previous, &ShaderRecompiler::ShaderSource::Linked::id);
+		    it != links.end()) {
+			std::rotate(it, it + 1, links.end());
+		}
+		if (links.size() > MaxParkedLinks) {
+			const auto dropped = links.front().id;
+			parked_plans.erase(dropped);
+			links.erase(links.begin());
+		}
+	}
 	resource_plan.source_reads = call_source->reads;
-	return revision != call_source->revision;
+	return link;
 }
 
 template <bool HasCalls>
@@ -216,19 +244,56 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
 	EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
 	                                                    specialization));
-	for (auto& candidate: modules) {
-		const auto& layout = candidate.info.bindings;
-		if (layout.push_data_start_dword !=
-		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) ||
-		    candidate.specialization != specialization) {
-			continue;
+	// The second pass accepts a variant that differs only in buffers that are now unbound.
+	for (const bool exact: {true, false}) {
+		for (auto& candidate: modules) {
+			const auto& layout = candidate.info.bindings;
+			if (layout.push_data_start_dword !=
+			        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) ||
+			    !(exact ? candidate.specialization == specialization
+			            : ServesUnboundBuffers(candidate.specialization))) {
+				continue;
+			}
+			if constexpr (HasCalls) {
+				if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
+			}
+			return &candidate;
 		}
-		if constexpr (HasCalls) {
-			if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
-		}
-		return &candidate;
 	}
 	return nullptr;
+}
+
+// An all-zero buffer descriptor binds the null buffer, which reads zero and drops writes under
+// any variant. A variant built for a bound, unformatted, directly addressed buffer therefore
+// behaves like the one that folds the unbound buffer's reads to zero, and translating that one
+// (about half a second for a large compute program) gains nothing.
+bool PipelineCache::Program::ServesUnboundBuffers(
+    const ShaderRecompiler::IR::ResourceSpecialization& built) const {
+	using Buffer = ShaderRecompiler::IR::ResourceSpecialization::Buffer;
+	const auto& wanted = specialization;
+	if (built.images != wanted.images || built.samplers != wanted.samplers ||
+	    built.buffers.size() != wanted.buffers.size() ||
+	    resources.buffers.size() != wanted.buffers.size()) {
+		return false;
+	}
+	constexpr auto direct = ShaderRecompiler::IR::BufferResource::NoIndirectBuffer;
+	for (size_t i = 0; i < wanted.buffers.size(); ++i) {
+		const Buffer& have = built.buffers[i];
+		const Buffer& want = wanted.buffers[i];
+		if (have == want) continue;
+		const bool unbound = std::ranges::all_of(resources.buffers[i].dwords,
+		                                         [](uint32_t dword) { return dword == 0u; });
+		const auto plain = [&](const Buffer& buffer) {
+			return buffer.descriptor_format == Prospero::BufferFormat::kInvalid &&
+			       !buffer.scalar_empty && buffer.indirect_root == direct &&
+			       buffer.indirect_mapping_offset == 0u && buffer.indirect_search_iterations == 0u;
+		};
+		// The built variant must read the buffer, not fold it away as unbound itself.
+		if (!unbound || !plain(have) || !plain(want) || (have.packed_stride & 0x3fffu) == 0u) {
+			return false;
+		}
+	}
+	return true;
 }
 
 // The same inputs give the same module id across runs.
@@ -410,7 +475,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (cached.skip_dispatch) return nullptr;
 		ShaderModule* module = nullptr;
 		if (cached.call_source) {
-			source_changed = cached.RefreshCallSource(runtime);
+			source_changed = cached.RefreshCallSource(runtime) == Program::Link::New;
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
 		} else {
 			module = cached.FindModule<false>(runtime, push_data);

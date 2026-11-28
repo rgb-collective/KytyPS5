@@ -221,13 +221,18 @@ private:
 	struct Program {
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
 		ShaderRecompiler::IR::ResourcePlan           resource_plan;
+		// Resource plans of the call source's parked links, by link id.
+		std::unordered_map<uint64_t, ShaderRecompiler::IR::ResourcePlan> parked_plans;
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::vector<ShaderModule>                    modules;
 		bool                                         skip_dispatch = false;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
-		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
+		[[nodiscard]] bool ServesUnboundBuffers(
+		    const ShaderRecompiler::IR::ResourceSpecialization& built) const;
+		enum class Link { Unchanged, Reused, New };
+		Link RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         ShaderRecompiler::IR::PushData::Window  push_data);
