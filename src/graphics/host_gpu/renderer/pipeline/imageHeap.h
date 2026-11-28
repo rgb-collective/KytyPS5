@@ -69,6 +69,14 @@ private:
 	// A stale element's slots move to a new element of its descriptor, a buried one's to null.
 	enum class State : uint8_t { Live, Stale, Buried };
 
+	struct View;
+
+	// A view slot that selects an element.
+	struct SlotRef {
+		View*    view = nullptr;
+		uint32_t slot = 0;
+	};
+
 	struct Element {
 		Key      key;
 		ImageId  image;
@@ -76,6 +84,9 @@ private:
 		uint32_t kind   = 0;
 		uint32_t refs   = 0; // Slots of all views that select it.
 		State    state  = State::Live;
+		std::vector<SlotRef> users; // The slots that select it, so Repoint visits only those.
+		GuestRange           range;    // In m_held or m_dcc: the guest range of its image.
+		GuestRange           metadata; // In m_dcc: its color metadata.
 	};
 
 	struct Memory;
@@ -88,6 +99,7 @@ private:
 		uint64_t                     limit   = 0; // Probes a key domain allows, if fewer.
 		ImageResource                root;
 		std::vector<uint32_t>        slots; // Plus a trailing null slot.
+		std::vector<uint32_t>        user_pos; // Per slot, its place in the element's users.
 		std::vector<uint32_t>        kind_keys;
 		std::vector<DescriptorValue> kinds; // One representative per kind_keys entry.
 		std::unique_ptr<Buffer>      buffer;
@@ -117,6 +129,8 @@ private:
 	void     UpdateProbes(View& view, uint64_t begin, uint64_t end);
 	void     UpdateProbe(View& view, uint64_t probe);
 	void     Assign(View& view, size_t slot, uint32_t entry);
+	void     Link(View& view, size_t slot, uint32_t index);
+	void     Unlink(View& view, size_t slot, uint32_t index);
 	uint32_t Intern(View& view, uint32_t kind, const Key& key);
 	void     Release(uint32_t entry);
 	void     Retire();
@@ -142,10 +156,13 @@ private:
 	std::vector<uint32_t>                             m_free;
 	std::vector<uint32_t>                             m_pending;  // Not yet resolved.
 	std::vector<uint32_t>                             m_released; // Unselected after the upload.
+	std::vector<uint32_t>                             m_marked; // Stale or buried since Repoint.
 	std::vector<uint32_t>                             m_held; // Another extent holds the address.
 	std::vector<uint32_t>                             m_dcc;  // Metadata clears apply per draw.
 	std::vector<std::pair<uint64_t, ImageId>>         m_away; // Serial, image: not read layout.
-	uint64_t                                          m_held_serial = 0; // Image::serials.
+	std::vector<GuestRange>                           m_created; // Image::created_ranges.
+	std::vector<GuestRange>                           m_metadata_writes; // Image::metadata_writes.
+	bool                                              m_full_retry = true; // Once per frame.
 	std::deque<std::pair<uint64_t, uint32_t>>         m_retired; // Tick, element.
 	std::vector<std::pair<size_t, size_t>>            m_runs;
 	std::vector<uint32_t>                             m_scratch;

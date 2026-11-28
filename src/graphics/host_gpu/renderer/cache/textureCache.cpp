@@ -226,6 +226,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	});
 	image.registered = true;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
+	Image::ImageAppeared(data);
 	m_resolve_cache.Invalidate();
 	m_total_used_memory += image.AccountedSize();
 }
@@ -233,6 +234,7 @@ void TextureCache::RegisterImage(ImageId id) {
 void TextureCache::UnregisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	image.HeapChanged();
+	Image::ImageAppeared(image.info.data);
 	UntrackImage(id);
 	ForEachPage(image.info.data.address, image.info.data.size, [this, id](uint64_t page) {
 		auto* bucket = m_image_page_table.Find(page);

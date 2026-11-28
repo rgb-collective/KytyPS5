@@ -137,6 +137,26 @@ public:
 
 	static inline std::mutex              heap_mutex; // After TextureCache::m_lock.
 	static inline std::vector<HeapChange> heap_changes;
+	// Ranges of images registered or unregistered while heaps hold elements for another
+	// extent; under heap_mutex.
+	static inline std::atomic<bool>       track_created {false};
+	static inline std::vector<GuestRange> created_ranges;
+	static void ImageAppeared(const GuestRange& range) {
+		if (track_created.load(std::memory_order_relaxed)) {
+			std::scoped_lock lock {heap_mutex};
+			created_ranges.push_back(range);
+		}
+	}
+	// Guest ranges whose color metadata may have changed while heaps hold DCC elements; under
+	// heap_mutex.
+	static inline std::atomic<bool>       track_metadata {false};
+	static inline std::vector<GuestRange> metadata_writes;
+	static void MetadataWritten(uint64_t address, uint64_t size) {
+		if (size != 0 && track_metadata.load(std::memory_order_relaxed)) {
+			std::scoped_lock lock {heap_mutex};
+			metadata_writes.push_back({address, size});
+		}
+	}
 	static inline std::atomic<uint64_t>   serials {0};
 
 	// Unique per image, unlike ImageId: freed slots are reused.
