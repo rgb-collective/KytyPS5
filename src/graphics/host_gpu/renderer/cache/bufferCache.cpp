@@ -29,6 +29,11 @@ constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
 // GPU-modified ranges come as many small scattered islands, so a readback widens to a window.
 constexpr uint64_t DownloadWindowSize = 512 * 1024;
+// A writable bind this large is an arena the guest keeps other data in. Its shaders write a few
+// cells at data-dependent offsets, yet the whole range has to count as GPU-modified, so the
+// guest's and the command processor's own reads of it fault many times a frame. In host memory
+// those reads need no copy command, only the writes before them to finish.
+constexpr uint64_t HostBufferBindSize = 64ull * 1024 * 1024;
 
 std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandScheduler& scheduler,
                                         StreamBuffer& staging, uint64_t size, uint64_t alignment,
@@ -172,6 +177,30 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		return false;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+
+	if (buffer.Usage() == MemoryUsage::Download) {
+		// The buffer is the download. Writes of submitted ticks are usually done by now, so
+		// only a range written since the last submit costs a submit and a wait.
+		const auto current = m_scheduler.CurrentTick();
+		const bool pending = m_tick_writes_tick == current && m_tick_writes.Intersects(vaddr, size);
+		const auto tick    = pending ? current : current - 1;
+		auto publish = [&buffer, buffer_address, copies = std::move(copies)] {
+			for (const auto& copy: copies) {
+				buffer.Invalidate(copy.srcOffset, copy.size);
+				Libs::LibKernel::Memory::WriteBacking(buffer_address + copy.srcOffset,
+				                                      buffer.Mapped().data() + copy.srcOffset,
+				                                      copy.size);
+			}
+		};
+		if constexpr (async) {
+			m_scheduler.DeferPriorityOperation(std::move(publish));
+		} else {
+			m_scheduler.Wait(tick);
+			m_scheduler.WaitPriorityOperations(tick);
+			publish();
+		}
+		return true;
+	}
 
 	auto download = m_download_buffer.MapDownload(total_size, 64);
 	for (auto& copy: copies) {
@@ -391,15 +420,32 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	DeleteBuffer(overlap_id);
 }
 
+void BufferCache::NoteTickWrite(uint64_t vaddr, uint64_t size) {
+	if (const auto tick = m_scheduler.CurrentTick(); m_tick_writes_tick != tick) {
+		m_tick_writes      = {};
+		m_tick_writes_tick = tick;
+	}
+	m_tick_writes.Add(vaddr, size);
+}
+
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	size               = end - vaddr;
 	const auto overlap = ResolveOverlaps(vaddr, size);
 
+	bool host = std::exchange(m_host_buffer_hint, false);
+	for (auto it = overlap.first; it != overlap.last; ++it) {
+		host |= m_slot_buffers[it->second].Usage() == MemoryUsage::Download;
+	}
 	const auto id = m_slot_buffers.insert(
-	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
-	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin);
+	    m_graphics, m_scheduler, host ? MemoryUsage::Download : MemoryUsage::DeviceLocal,
+	    overlap.begin, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+	    overlap.end - overlap.begin);
+	if (host && overlap.first != overlap.last) {
+		// The joined contents arrive by copy commands of this tick.
+		NoteTickWrite(overlap.begin, overlap.end - overlap.begin);
+	}
 	const auto& buffer = m_slot_buffers[id];
 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
@@ -511,12 +557,23 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 
 	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
-		id = FindBuffer(vaddr, size);
+		m_host_buffer_hint = is_written && size >= HostBufferBindSize;
+		id                 = FindBuffer(vaddr, size);
+		m_host_buffer_hint = false;
+	}
+	if (is_written && size >= HostBufferBindSize &&
+	    m_slot_buffers[id].Usage() == MemoryUsage::DeviceLocal) {
+		// Rebuild it in host memory; the join copies its contents over.
+		m_host_buffer_hint = true;
+		id                 = CreateBuffer(vaddr, size);
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
+		if (buffer.Usage() == MemoryUsage::Download) {
+			NoteTickWrite(vaddr, size);
+		}
 		m_gpu_modified_ranges.Add(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 	}
