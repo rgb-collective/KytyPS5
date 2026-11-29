@@ -552,8 +552,9 @@ HostStats HostStatsSampler::Sample() {
 			if (thread.cpu_ns < before) {
 				continue;
 			}
-			const double percent =
-			    static_cast<double>(thread.cpu_ns - before) / 1e9 / elapsed * 100.0;
+			// One thread cannot use more than a core; the two clocks are sampled a moment apart.
+			const double percent = std::min(
+			    static_cast<double>(thread.cpu_ns - before) / 1e9 / elapsed * 100.0, 100.0);
 			stats.busiest_threads.push_back(
 			    {thread.name.empty() ? "thread " + std::to_string(id) : thread.name, percent});
 		}
