@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <span>
@@ -122,6 +123,21 @@ struct GraphicContext {
 	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
 	void                   DeleteImage(VulkanImage& image);
 
+	// Images released by their owners, kept for the next image of the same description. The
+	// guest frees and recreates the same large targets every frame; once the device heap is
+	// full and fragmented, a fresh allocation for one lands in host memory instead.
+	struct PooledImage {
+		vk::ImageCreateInfo                   info;
+		vk::Image                             image      = nullptr;
+		VmaAllocation                         allocation = nullptr;
+		uint64_t                              size       = 0;
+		std::chrono::steady_clock::time_point released;
+	};
+	std::mutex               image_pool_mutex;
+	std::vector<PooledImage> image_pool;
+	uint64_t                 image_pool_bytes = 0;
+	void                     TrimImagePool(uint64_t max_bytes, std::chrono::seconds max_age);
+
 	uint32_t screen_width  = 0;
 	uint32_t screen_height = 0;
 
@@ -153,6 +169,7 @@ struct VulkanImage {
 	uint32_t                      samples     = 1;
 	vk::ImageUsageFlags           usage       = {};
 	vk::ImageCreateFlags          flags       = {};
+	vk::ImageTiling               tiling      = vk::ImageTiling::eOptimal;
 	vk::Image                     image       = nullptr;
 	VulkanImageState              state;
 	std::vector<VulkanImageState> subresource_states;

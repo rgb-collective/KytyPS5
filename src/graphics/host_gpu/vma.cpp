@@ -20,6 +20,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <mutex>
+#include <chrono>
 #include <cinttypes>
 
 namespace Libs::Graphics {
@@ -56,6 +58,7 @@ void GraphicContext::DestroyAllocator() {
 	if (allocator == nullptr) {
 		return;
 	}
+	TrimImagePool(0, std::chrono::seconds(0));
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 }
@@ -150,39 +153,113 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 
+	const auto adopt = [&] {
+		image.format     = image_info.format;
+		image.image_type = image_info.imageType;
+		image.extent     = image_info.extent;
+		image.layers     = image_info.arrayLayers;
+		image.mip_levels = image_info.mipLevels;
+		image.samples    = static_cast<uint32_t>(image_info.samples);
+		image.usage      = image_info.usage;
+		image.flags      = image_info.flags;
+		image.tiling     = image_info.tiling;
+		image.state      = {.layout = image_info.initialLayout};
+		image.subresource_states.clear();
+	};
+	if (image_info.pNext == nullptr && image_info.initialLayout == vk::ImageLayout::eUndefined &&
+	    image_info.sharingMode == vk::SharingMode::eExclusive) {
+		std::lock_guard lock(image_pool_mutex);
+		const auto pooled = std::ranges::find_if(image_pool, [&](const PooledImage& entry) {
+			const auto& info = entry.info;
+			return info.format == image_info.format && info.imageType == image_info.imageType &&
+			       info.extent == image_info.extent && info.arrayLayers == image_info.arrayLayers &&
+			       info.mipLevels == image_info.mipLevels && info.samples == image_info.samples &&
+			       info.usage == image_info.usage && info.flags == image_info.flags &&
+			       info.tiling == image_info.tiling;
+		});
+		if (pooled != image_pool.end()) {
+			// Its contents are undefined, as a new image's are; the first transition discards them.
+			image.image      = pooled->image;
+			image.allocation = pooled->allocation;
+			image_pool_bytes -= pooled->size;
+			image_pool.erase(pooled);
+			adopt();
+			return true;
+		}
+	}
+
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 
 	vk::Image::CType native_image = VK_NULL_HANDLE;
-	const auto        result       = static_cast<vk::Result>(
+	auto              result       = static_cast<vk::Result>(
 	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
+	if (result != vk::Result::eSuccess) {
+		// Pooled images hold memory this one may need.
+		TrimImagePool(0, std::chrono::seconds(0));
+		result = static_cast<vk::Result>(
+		    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+		                   &alloc_info, &native_image, &image.allocation, nullptr));
+	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
 		LogMemoryBudget();
 		return false;
 	}
-
-	image.format     = image_info.format;
-	image.image_type = image_info.imageType;
-	image.extent     = image_info.extent;
-	image.layers     = image_info.arrayLayers;
-	image.mip_levels = image_info.mipLevels;
-	image.samples    = static_cast<uint32_t>(image_info.samples);
-	image.usage      = image_info.usage;
-	image.flags      = image_info.flags;
-	image.state      = {.layout = image_info.initialLayout};
-	image.subresource_states.clear();
-
+	adopt();
 	return true;
 }
+
+void GraphicContext::TrimImagePool(uint64_t max_bytes, std::chrono::seconds max_age) {
+	std::lock_guard lock(image_pool_mutex);
+	const auto      now = std::chrono::steady_clock::now();
+	// Oldest first.
+	while (!image_pool.empty() &&
+	       (image_pool_bytes > max_bytes || now - image_pool.front().released > max_age)) {
+		auto& entry = image_pool.front();
+		vmaDestroyImage(allocator, entry.image, entry.allocation);
+		image_pool_bytes -= entry.size;
+		image_pool.erase(image_pool.begin());
+	}
+}
+
 
 void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
-	vmaDestroyImage(allocator, image.image, image.allocation);
+	// Large images in device memory are worth keeping: they are the ones recreated every frame
+	// and the ones a full heap cannot place again.
+	constexpr uint64_t           MinPooledSize = 1ull << 20;
+	constexpr uint64_t           MaxPoolBytes  = 512ull << 20;
+	constexpr std::chrono::seconds MaxPoolAge {4};
+	VmaAllocationInfo     allocation {};
+	VkMemoryPropertyFlags properties = 0;
+	vmaGetAllocationInfo(allocator, image.allocation, &allocation);
+	vmaGetAllocationMemoryProperties(allocator, image.allocation, &properties);
+	if (allocation.size >= MinPooledSize && (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+		vk::ImageCreateInfo info {};
+		info.format      = image.format;
+		info.imageType   = image.image_type;
+		info.extent      = image.extent;
+		info.arrayLayers = image.layers;
+		info.mipLevels   = image.mip_levels;
+		info.samples     = static_cast<vk::SampleCountFlagBits>(image.samples);
+		info.usage       = image.usage;
+		info.flags       = image.flags;
+		info.tiling      = image.tiling;
+		{
+			std::lock_guard lock(image_pool_mutex);
+			image_pool.push_back({info, image.image, image.allocation, allocation.size,
+			                      std::chrono::steady_clock::now()});
+			image_pool_bytes += allocation.size;
+		}
+		TrimImagePool(MaxPoolBytes, MaxPoolAge);
+	} else {
+		vmaDestroyImage(allocator, image.image, image.allocation);
+	}
 	image.image      = nullptr;
 	image.allocation = nullptr;
 }
