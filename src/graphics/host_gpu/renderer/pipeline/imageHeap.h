@@ -143,6 +143,7 @@ private:
 	uint32_t Allocate();
 	void     Resize(Memory& memory, uint64_t base, uint64_t size);
 	void     WriteDescriptors();
+	void     Report(const char* reason);
 
 	RenderContext&                       m_context;
 	PageManager&                         m_page_manager;
@@ -163,6 +164,7 @@ private:
 	std::vector<GuestRange>                           m_created; // Image::created_ranges.
 	std::vector<GuestRange>                           m_metadata_writes; // Image::metadata_writes.
 	bool                                              m_full_retry = true; // Once per frame.
+	size_t                                            m_report_peak = 0; // KYTY_IMAGE_HEAP_STATS.
 	std::deque<std::pair<uint64_t, uint32_t>>         m_retired; // Tick, element.
 	std::vector<std::pair<size_t, size_t>>            m_runs;
 	std::vector<uint32_t>                             m_scratch;

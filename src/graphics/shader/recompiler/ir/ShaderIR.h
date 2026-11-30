@@ -362,8 +362,11 @@ inline constexpr uint32_t ImageBindingCount           = 50u;
 // Resident image heaps share one sampled-image array at binding 0 of this set. A heap slot
 // word is kind << ImageHeapKindShift | element; element 0 is the null descriptor.
 inline constexpr uint32_t ImageHeapSet                = 1u;
-inline constexpr uint32_t ImageHeapCapacity           = 65536u;
+// A 4 MiB table of 32-byte descriptors, sampled at several dimensions, can select more than
+// 64K images in gameplay. Half the encodable elements leaves room under a 1M per-stage limit.
+inline constexpr uint32_t ImageHeapCapacity           = 1u << 19u;
 inline constexpr uint32_t ImageHeapKindShift          = 20u;
+static_assert(ImageHeapCapacity <= 1u << ImageHeapKindShift);
 
 enum class DescriptorBindingKind : uint32_t {
 	Buffers  = 0u,

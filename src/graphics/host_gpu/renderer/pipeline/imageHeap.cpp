@@ -14,6 +14,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
+#include <unordered_set>
 #include <iterator>
 #include <xxhash.h>
 
@@ -388,13 +391,14 @@ void ImageHeap::Release(uint32_t entry) {
 	m_released.push_back(index);
 }
 
-// A released element leaves once the tick of the upload that unselects it ends, so no list may
-// keep its index.
+// A released element leaves once the current tick ends, so no list may keep its index. Work
+// recorded after that point reads the slots of its views only after a commit uploads them.
 void ImageHeap::Retire() {
 	if (m_released.empty()) return;
 	const auto released = [&](uint32_t index) { return m_elements[index].refs == 0u; };
 	std::erase_if(m_held, released);
 	std::erase_if(m_dcc, released);
+	std::erase_if(m_pending, released);
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
 	for (const auto index: m_released) m_retired.emplace_back(tick, index);
 	m_released.clear();
@@ -475,15 +479,23 @@ ImageId ImageHeap::CurrentImage(const Image::HeapChange& change) {
 
 uint32_t ImageHeap::Allocate() {
 	auto& scheduler = m_context.GetCommandScheduler();
+	// Dropped dispatches acquire tables without committing, so releases must not wait for one.
+	if (m_free.empty()) Retire();
 	while (!m_retired.empty() && scheduler.IsFree(m_retired.front().first)) {
 		m_free.push_back(m_retired.front().second);
 		m_retired.pop_front();
 	}
 	if (m_free.empty()) {
 		if (m_elements.size() == IR::ImageHeapCapacity) {
+			Report("full");
 			EXIT("image heaps exceed %u resident images\n", IR::ImageHeapCapacity);
 		}
 		m_elements.emplace_back();
+		static const bool stats = std::getenv("KYTY_IMAGE_HEAP_STATS") != nullptr;
+		if (stats && m_elements.size() >= m_report_peak + 4096u) {
+			m_report_peak = m_elements.size();
+			Report("peak");
+		}
 		return static_cast<uint32_t>(m_elements.size() - 1u);
 	}
 	const auto index = m_free.back();
@@ -738,6 +750,7 @@ void ImageHeap::RunGarbageCollector() {
 		Drop(*memory);
 		return true;
 	});
+	Retire();
 	m_suspend_draw = m_draw;
 	m_full_retry   = true;
 }
@@ -754,6 +767,77 @@ void ImageHeap::Drop(Memory& memory) {
 		}
 		if (scheduler.Active()) {
 			scheduler.DeferOperation([buffer = std::move(view->buffer)] {});
+		}
+	}
+}
+
+// Where the elements went, for a heap that fills.
+void ImageHeap::Report(const char* reason) {
+	size_t states[3] {};
+	size_t unreferenced = 0, imaged = 0, users = 0;
+	std::unordered_map<uint64_t, uint32_t> per_image; // Serial: elements of it.
+	for (size_t index = 1; index < m_elements.size(); ++index) {
+		const auto& element = m_elements[index];
+		if (element.refs == 0u) {
+			++unreferenced;
+			continue;
+		}
+		++states[static_cast<int>(element.state)];
+		users += element.users.size();
+		if (element.image) {
+			++imaged;
+			++per_image[element.serial];
+		}
+	}
+	auto& master = m_context.GetCommandScheduler().GetMasterSemaphore();
+	std::fprintf(stderr,
+	             "ImageHeap %s: elements %zu free %zu retired %zu (oldest tick %llu, current %llu, gpu "
+	             "%llu) released %zu pending %zu marked %zu held %zu dcc %zu index %zu\n",
+	             reason, m_elements.size(), m_free.size(), m_retired.size(),
+	             static_cast<unsigned long long>(m_retired.empty() ? 0u : m_retired.front().first),
+	             static_cast<unsigned long long>(master.CurrentTick()),
+	             static_cast<unsigned long long>(master.KnownGpuTick()), m_released.size(),
+	             m_pending.size(), m_marked.size(), m_held.size(), m_dcc.size(), m_index.size());
+	std::fprintf(stderr,
+	             "ImageHeap %s: referenced live %zu stale %zu buried %zu, unreferenced %zu, with image "
+	             "%zu over %zu images, users %zu, draw %llu\n",
+	             reason, states[0], states[1], states[2], unreferenced, imaged, per_image.size(), users,
+	             static_cast<unsigned long long>(m_draw));
+	std::vector<std::pair<uint32_t, uint64_t>> shared;
+	for (const auto& [serial, count]: per_image) shared.emplace_back(count, serial);
+	std::ranges::sort(shared, std::greater {});
+	for (size_t i = 0; i < std::min<size_t>(shared.size(), 6u); ++i) {
+		std::fprintf(stderr, "ImageHeap %s:   image serial %llu has %u elements\n", reason,
+		             static_cast<unsigned long long>(shared[i].second), shared[i].first);
+	}
+	std::unordered_set<uint32_t> distinct;
+	for (const auto& memory: m_memories) {
+		distinct.clear();
+		size_t selected = 0;
+		for (const auto& view: memory->views) {
+			for (uint64_t probe = 0; probe < view->count; ++probe) {
+				const auto entry = view->slots[(view->first + probe * view->step) / 4u] & ElementMask;
+				if (entry == 0u) continue;
+				++selected;
+				distinct.insert(entry);
+			}
+		}
+		std::fprintf(stderr,
+		             "ImageHeap %s:   table %llx size %llu idle %u age %llu draws, views %zu, "
+		             "selected %zu, elements %zu, dead %zu\n",
+		             reason, static_cast<unsigned long long>(memory->base),
+		             static_cast<unsigned long long>(memory->size), memory->idle,
+		             static_cast<unsigned long long>(m_draw - memory->draw), memory->views.size(),
+		             selected, distinct.size(), memory->dead.size());
+		for (const auto& view: memory->views) {
+			std::fprintf(stderr,
+			             "ImageHeap %s:     view step %llu first %llu count %llu limit %llu r128 %d "
+			             "dim %d kinds %zu\n",
+			             reason, static_cast<unsigned long long>(view->step),
+			             static_cast<unsigned long long>(view->first),
+			             static_cast<unsigned long long>(view->count),
+			             static_cast<unsigned long long>(view->limit), int(view->root.r128),
+			             static_cast<int>(view->root.dimension), view->kind_keys.size());
 		}
 	}
 }
