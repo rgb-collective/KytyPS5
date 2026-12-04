@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/file.h"
 
+#include <algorithm>
 #include <array>
 
 namespace Libs::Graphics::Pm4 {
@@ -82,6 +83,129 @@ constexpr auto g_register_names = MakeRegisterNames();
 constexpr auto g_opcode_names   = MakeOpcodeNames();
 
 } // namespace
+
+std::optional<DirectDispatch> DecodeDispatchDirect(uint32_t                  header,
+                                                   std::span<const uint32_t> payload) {
+	if (static_cast<PacketType>(header >> 30u) != PacketType::Type3 ||
+	    ((header >> 8u) & 0xffu) != IT_DISPATCH_DIRECT || KYTY_PM4_LEN(header) != 5u ||
+	    payload.size() < 4u) {
+		return std::nullopt;
+	}
+	return DirectDispatch {{payload[0], payload[1], payload[2]}, payload[3]};
+}
+
+std::optional<GuestComputeDispatch> DecodeGuestComputeDispatch(std::span<const uint32_t> commands,
+                                                             GuestComputeDecodeError* error) {
+	constexpr std::array registers {
+	    COMPUTE_PGM_LO,       COMPUTE_PGM_HI,           COMPUTE_NUM_THREAD_X, COMPUTE_NUM_THREAD_Y,
+	    COMPUTE_NUM_THREAD_Z, COMPUTE_PGM_RSRC1,        COMPUTE_PGM_RSRC2,    COMPUTE_PGM_RSRC3,
+	    COMPUTE_USER_DATA_0,  COMPUTE_USER_DATA_0 + 1u,
+	};
+	std::array<uint32_t, registers.size()> values {};
+	std::array<bool, registers.size()>     written {};
+	std::optional<DirectDispatch>          dispatch;
+	size_t                                 offset          = 0;
+	size_t                                 packet_offset   = 0;
+	size_t                                 dispatch_offset = 0;
+	uint32_t                               header          = 0;
+	uint32_t                               dispatch_header = 0;
+	const auto reject = [&](const char* reason,
+	                        std::optional<uint32_t> reg = std::nullopt)
+	    -> std::optional<GuestComputeDispatch> {
+		if (error != nullptr) {
+			*error = {packet_offset, header, g_opcode_names[(header >> 8u) & 0xffu], reason, reg};
+		}
+		return std::nullopt;
+	};
+
+	while (offset < commands.size()) {
+		packet_offset = offset;
+		header        = commands[offset];
+		if (header == 0x80000000u) {
+			++offset;
+			continue;
+		}
+		// Allow the shader-type bit. This subset has no predication or custom packet controls.
+		if (static_cast<PacketType>(header >> 30u) != PacketType::Type3 || (header & 0xfdu) != 0u) {
+			return reject("unsupported PM4 packet type or header flags");
+		}
+		const auto size = PacketSizeDw(header);
+		if (size > commands.size() - offset) {
+			return reject("truncated PM4 packet");
+		}
+		const auto payload = commands.subspan(offset + 1u, size - 1u);
+		offset += size;
+		const auto opcode = (header >> 8u) & 0xffu;
+		if (opcode == IT_NOP) {
+			continue;
+		}
+		if (dispatch.has_value()) {
+			return reject("non-padding packet follows the direct dispatch");
+		}
+		if (opcode == IT_DISPATCH_DIRECT) {
+			dispatch        = DecodeDispatchDirect(header, payload);
+			dispatch_offset = packet_offset;
+			dispatch_header = header;
+			if (!dispatch.has_value()) {
+				return reject("invalid direct dispatch packet");
+			}
+			const auto missing = std::ranges::find(written, false);
+			if (missing != written.end()) {
+				return reject("required compute register was not written",
+				              registers[static_cast<size_t>(missing - written.begin())]);
+			}
+			continue;
+		}
+		if (opcode != IT_SET_SH_REG) {
+			return reject("opcode is outside the native direct-compute subset");
+		}
+		if (payload.size() < 2u) {
+			return reject("SET_SH_REG has no register value");
+		}
+		auto reg = payload.front();
+		for (const auto value: payload.subspan(1u)) {
+			const auto slot = std::ranges::find(registers, reg);
+			if (slot == registers.end()) {
+				return reject("unsupported compute register", reg);
+			}
+			const auto index = static_cast<size_t>(slot - registers.begin());
+			values[index]    = value;
+			written[index]   = true;
+			++reg;
+		}
+	}
+
+	if (!dispatch.has_value()) {
+		packet_offset = commands.size();
+		header = 0;
+		return reject("no direct dispatch in the command buffer");
+	}
+	packet_offset = dispatch_offset;
+	header        = dispatch_header;
+	constexpr auto supported_initiator =
+	    COMPUTE_DISPATCH_INITIATOR_COMPUTE_SHADER_EN |
+	    COMPUTE_DISPATCH_INITIATOR_FORCE_START_AT_000 | COMPUTE_DISPATCH_INITIATOR_ORDER_MODE |
+	    (COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_MASK << COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT);
+	const auto [program_lo, program_hi, thread_x, thread_y, thread_z, rsrc1, rsrc2, rsrc3,
+	            output_lo, output_hi] = values;
+	const auto       program = (uint64_t {program_lo} << 8u) | (uint64_t {program_hi} << 40u);
+	const auto       output  = uint64_t {output_lo} | (uint64_t {output_hi} << 32u);
+	const auto       groups  = dispatch->counts;
+	const std::array threads {thread_x, thread_y, thread_z};
+	const auto       initiator = dispatch->initiator;
+	// This subset launches whole workgroups and supplies exactly two user SGPRs.
+	if ((initiator & ~supported_initiator) != 0u ||
+	    (initiator & COMPUTE_DISPATCH_INITIATOR_COMPUTE_SHADER_EN) == 0u || program_hi > 0xffu ||
+	    program == 0u || output == 0u || (output & 3u) != 0u ||
+	    KYTY_PM4_GET(rsrc2, COMPUTE_PGM_RSRC2, USER_SGPR) != 2u ||
+	    KYTY_PM4_GET(rsrc2, COMPUTE_PGM_RSRC2, SCRATCH_EN) != 0u ||
+	    std::ranges::find(groups, 0u) != groups.end() ||
+	    std::ranges::any_of(threads, [](uint32_t n) { return n == 0u || n > 1024u; }) ||
+	    thread_x * thread_y * thread_z > 1024u) {
+		return reject("dispatch dimensions, address or resource fields are outside the native subset");
+	}
+	return GuestComputeDispatch {program, output, groups, threads, initiator, rsrc1, rsrc2, rsrc3};
+}
 
 void DumpPm4PacketStream(Common::File* file, const uint32_t* cmd_buffer, uint32_t start_dw,
                          uint32_t num_dw) {

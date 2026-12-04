@@ -6,6 +6,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/neoTrace.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -18,6 +19,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
+#include "graphics/presentation/window.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/hmd2.h"
@@ -31,6 +33,7 @@
 #include <fmt/format.h>
 #include <list>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -170,6 +173,8 @@ struct VideoOutBuffer {
 	int      group_index      = -1;
 	uint64_t data_address     = 0;
 	uint64_t metadata_address = 0;
+	uint64_t data_size        = 0;
+	uint64_t metadata_size    = 0;
 
 	[[nodiscard]] bool Occupied() const noexcept { return group_index >= 0; }
 };
@@ -180,6 +185,18 @@ struct BufferAttributeGroup {
 	bool                     occupied = false;
 
 	[[nodiscard]] Graphics::ImageInfo ImageInfo(const VideoOutBuffer& buffer) const;
+};
+
+struct NeoFlipRequest {
+	int                  index;
+	int64_t              flip_arg;
+	uint64_t             submit_ptc;
+	uint32_t             width;
+	uint32_t             height;
+	std::vector<uint8_t> rgba;
+	uint64_t             trace_frame_id;
+	uint64_t             color_guest_va;
+	std::optional<NeoWorldFrameCandidate> world_candidate;
 };
 
 struct VideoOutConfig {
@@ -199,6 +216,7 @@ struct VideoOutConfig {
 	VideoOutVblankStatus                vblank_status;
 	std::array<VideoOutBuffer, VIDEO_OUT_BUFFER_NUM_MAX>                 buffers;
 	std::array<BufferAttributeGroup, VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX> groups;
+	std::list<NeoFlipRequest>                                            neo_flips;
 	// The flip and wait packets name a buffer by its label.
 	std::array<uint64_t, VIDEO_OUT_BUFFER_NUM_MAX> labels {};
 };
@@ -256,10 +274,12 @@ public:
 	                                             VIDEO_OUT_BUS_TYPE_HMD2_MAIN};
 	static constexpr int VIDEO_OUT_NUM_MAX = VIDEO_OUT_BUSES.size() + 1;
 
-	Impl(uint32_t width, uint32_t height, Graphics::Presenter& presenter)
-	    : width(width), height(height), m_renderer(presenter.Renderer()), m_presenter(presenter),
-	      m_flip_queue(presenter, width, height) {
+	Impl(uint32_t width, uint32_t height, Graphics::Presenter* presenter)
+	    : width(width), height(height), m_presenter(presenter) {
 		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+		if (m_presenter != nullptr) {
+			m_flip_queue = std::make_unique<FlipQueue>(*m_presenter, width, height);
+		}
 		m_present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
 	}
 	~Impl();
@@ -270,10 +290,28 @@ public:
 	VideoOutConfig* Get(int handle);
 	VideoOutConfig* GetByLabel(const uint64_t* label);
 	int             SetFlipMaster(int slave_handle, int master_handle);
+	int             ValidateNeoFrame(int handle, int index, int flip_mode, uint64_t label,
+	                                 uint64_t color_guest_va, uint32_t width, uint32_t height);
+	int             SubmitNeoFrame(int handle, int index, int flip_mode, int64_t flip_arg,
+	                               uint64_t color_guest_va, uint32_t width, uint32_t height,
+	                               std::vector<uint8_t> rgba, uint64_t trace_frame_id,
+	                               std::optional<NeoWorldFrameCandidate> world_candidate);
+	std::optional<NeoInitialRgb10Frame> DescribeNeoInitialRgb10Frame(
+	    int handle, int index, int flip_mode, uint64_t label);
+	int SubmitNeoInitialRgb10Frame(int handle, int index, int flip_mode, int64_t flip_arg,
+	                               uint64_t label, const NeoInitialRgb10Frame& source,
+	                               std::vector<uint8_t> rgba, uint64_t trace_frame_id);
+	NeoLabelStatus  CheckNeoLabel(uint64_t address, int index);
+	bool            NeoOverlapsRegisteredBuffer(uint64_t address, uint64_t size);
 
-	FlipQueue&               GetFlipQueue() { return m_flip_queue; }
-	Graphics::RenderContext& Renderer() const noexcept { return m_renderer; }
-	bool                     IsHdrSupported() const noexcept { return m_presenter.IsHdrSupported(); }
+	FlipQueue& GetFlipQueue() {
+		EXIT_IF(m_flip_queue == nullptr);
+		return *m_flip_queue;
+	}
+	Graphics::Presenter* VulkanPresenter() const noexcept { return m_presenter; }
+	bool IsHdrSupported() const noexcept {
+		return m_presenter != nullptr && m_presenter->IsHdrSupported();
+	}
 
 	void VblankBegin();
 	void VblankEnd();
@@ -283,15 +321,19 @@ public:
 	const uint32_t height;
 
 private:
+	int                  NeoFramePortStatus(int handle);
+	void                 FlipNeoFrame();
+	static constexpr int NeoMainHandle = 1;
+	static_assert(VIDEO_OUT_BUSES[NeoMainHandle - 1] == VIDEO_OUT_BUS_TYPE_MAIN);
+
 	[[nodiscard]] bool IsOpenedLocked(int handle) const {
 		return handle > 0 && handle < VIDEO_OUT_NUM_MAX && m_video_out_ctx[handle].opened;
 	}
 
 	Common::Mutex            m_mutex;
 	VideoOutConfig           m_video_out_ctx[VIDEO_OUT_NUM_MAX];
-	Graphics::RenderContext& m_renderer;
-	Graphics::Presenter&     m_presenter;
-	FlipQueue                m_flip_queue;
+	Graphics::Presenter* const m_presenter;
+	std::unique_ptr<FlipQueue>  m_flip_queue;
 	std::jthread             m_present_thread;
 };
 
@@ -492,6 +534,20 @@ static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
 	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
 }
 
+static void CompleteGuestFlipLocked(VideoOutConfig& cfg, int index, int64_t flip_arg,
+                                    uint64_t submit_ptc, FlipRequestSource source) {
+	cfg.flip_vblank = cfg.vblank_status.count;
+	cfg.flip_status.count++;
+	cfg.flip_status.processTime              = LibKernel::KernelGetProcessTime();
+	cfg.flip_status.processTimeCounter       = LibKernel::KernelGetProcessTimeCounter();
+	cfg.flip_status.submitProcessTimeCounter = submit_ptc;
+	cfg.flip_status.flipArg                  = flip_arg;
+	cfg.flip_status.currentBuffer            = index;
+	cfg.flip_status.flipPendingNum--;
+	cfg.flip_status.gcQueueNum -= source == FlipRequestSource::GpuEop;
+	TriggerVideoOutEvents(cfg, VideoOutEventKind::Flip, reinterpret_cast<void*>(flip_arg));
+}
+
 static bool IsValidBufferIndex(int index) {
 	return index >= VIDEO_OUT_BUFFER_INDEX_BLACK && index < VIDEO_OUT_BUFFER_NUM_MAX;
 }
@@ -591,7 +647,7 @@ Graphics::ImageInfo BufferAttributeGroup::ImageInfo(const VideoOutBuffer& buffer
 	return info;
 }
 
-VideoOutDriver::VideoOutDriver(uint32_t width, uint32_t height, Graphics::Presenter& presenter)
+VideoOutDriver::VideoOutDriver(uint32_t width, uint32_t height, Graphics::Presenter* presenter)
     : m_impl(std::make_unique<Impl>(width, height, presenter)) {}
 
 VideoOutDriver::~VideoOutDriver() = default;
@@ -602,12 +658,63 @@ VideoOutDriver::Impl& VideoOutDriver::State() noexcept {
 
 VideoOutDriver& VideoOutInit(uint32_t width, uint32_t height, Graphics::Presenter& presenter) {
 	EXIT_IF(g_video_out_driver != nullptr);
-	g_video_out_driver = std::make_unique<VideoOutDriver>(width, height, presenter);
+	g_video_out_driver = std::make_unique<VideoOutDriver>(width, height, &presenter);
 	return *g_video_out_driver;
+}
+
+void VideoOutInitNeo(uint32_t width, uint32_t height) {
+	EXIT_IF(g_video_out_driver != nullptr);
+	g_video_out_driver = std::make_unique<VideoOutDriver>(width, height, nullptr);
 }
 
 void VideoOutShutdown() {
 	g_video_out_driver.reset();
+}
+
+int VideoOutValidateNeoFrame(int handle, int index, int flip_mode, uint64_t label,
+                             uint64_t color_guest_va, uint32_t width, uint32_t height) {
+	if (g_video_out_driver == nullptr) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+	return DriverState().ValidateNeoFrame(handle, index, flip_mode, label, color_guest_va, width,
+	                                      height);
+}
+
+int VideoOutSubmitNeoFrame(int handle, int index, int flip_mode, int64_t flip_arg,
+                           uint64_t color_guest_va, uint32_t width, uint32_t height,
+                           std::vector<uint8_t> rgba, uint64_t trace_frame_id,
+                           std::optional<NeoWorldFrameCandidate> world_candidate) {
+	if (g_video_out_driver == nullptr) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+	return DriverState().SubmitNeoFrame(handle, index, flip_mode, flip_arg, color_guest_va, width,
+	                                    height, std::move(rgba), trace_frame_id, world_candidate);
+}
+
+std::optional<NeoInitialRgb10Frame> VideoOutDescribeNeoInitialRgb10Frame(
+    int handle, int index, int flip_mode, uint64_t label) {
+	return g_video_out_driver == nullptr ? std::nullopt
+	                                     : DriverState().DescribeNeoInitialRgb10Frame(handle, index,
+	                                                                                   flip_mode, label);
+}
+
+int VideoOutSubmitNeoInitialRgb10Frame(int handle, int index, int flip_mode, int64_t flip_arg,
+                                      uint64_t label, const NeoInitialRgb10Frame& source,
+                                      std::vector<uint8_t> rgba, uint64_t trace_frame_id) {
+	if (g_video_out_driver == nullptr) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+	return DriverState().SubmitNeoInitialRgb10Frame(handle, index, flip_mode, flip_arg, label, source,
+	                                                std::move(rgba), trace_frame_id);
+}
+
+NeoLabelStatus VideoOutCheckNeoLabel(uint64_t address, int index) {
+	return g_video_out_driver == nullptr ? NeoLabelStatus::Invalid
+	                                     : DriverState().CheckNeoLabel(address, index);
+}
+
+bool VideoOutNeoOverlapsRegisteredBuffer(uint64_t address, uint64_t size) {
+	return g_video_out_driver != nullptr && DriverState().NeoOverlapsRegisteredBuffer(address, size);
 }
 
 VideoOutDriver::Impl::~Impl() {
@@ -708,17 +815,26 @@ bool VideoOutDriver::Impl::Close(int handle) {
 		for (auto& group: config.groups) {
 			group = BufferAttributeGroup {};
 		}
+		if (m_presenter == nullptr) {
+			config.neo_flips.clear();
+			config.flip_status.flipPendingNum = 0;
+			config.flip_status.gcQueueNum     = 0;
+		}
 		config.vblank_cond.SignalAll();
 	}
 	if (master != nullptr) {
 		Common::LockGuard master_lock(master->mutex);
 		master->slave_count--;
 	}
-	m_flip_queue.Cancel(config);
+	if (m_flip_queue != nullptr) {
+		m_flip_queue->Cancel(config);
+	}
 	if (config.bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) {
 		g_headset_mirror = false;
 	}
-	m_presenter.ClearLayer(config.bus);
+	if (m_presenter != nullptr) {
+		m_presenter->ClearLayer(config.bus);
+	}
 	DeleteVideoOutEvents(flip_events, VideoOutEventKind::Flip);
 	DeleteVideoOutEvents(pre_vblank_events, VideoOutEventKind::PreVblankStart);
 	DeleteVideoOutEvents(vblank_events, VideoOutEventKind::Vblank);
@@ -743,6 +859,228 @@ VideoOutConfig* VideoOutDriver::Impl::GetByLabel(const uint64_t* label) {
 		}
 	}
 	return nullptr;
+}
+
+int VideoOutDriver::Impl::NeoFramePortStatus(int handle) {
+	if (m_presenter != nullptr) {
+		return VIDEO_OUT_ERROR_UNSUPPORTED_OPERATION;
+	}
+	if (handle != NeoMainHandle) {
+		return Get(handle) == nullptr ? VIDEO_OUT_ERROR_INVALID_HANDLE
+		                              : VIDEO_OUT_ERROR_PORT_UNSUPPORTED_FUNCTION;
+	}
+	return OK;
+}
+
+static int ValidateNeoFrameTargetLocked(const VideoOutConfig& cfg, int index, int flip_mode,
+                                        uint64_t color_guest_va, uint32_t width, uint32_t height) {
+	if (!cfg.opened) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+	if (flip_mode < VIDEO_OUT_FLIP_MODE_VSYNC || flip_mode > VIDEO_OUT_FLIP_MODE_VSYNC_MULTI ||
+	    cfg.master != nullptr || cfg.slave_count != 0) {
+		return VIDEO_OUT_ERROR_INVALID_FLIP_MODE;
+	}
+	if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX || !cfg.buffers[index].Occupied()) {
+		return VIDEO_OUT_ERROR_INVALID_INDEX;
+	}
+	const auto& target = cfg.buffers[index];
+	if (color_guest_va == 0 || target.data_address != color_guest_va) {
+		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+	}
+	const auto& attributes = cfg.groups[target.group_index].attribute;
+	if (width == 0 || height == 0 || width != attributes.width || height != attributes.height) {
+		return VIDEO_OUT_ERROR_INVALID_RESOLUTION;
+	}
+	Graphics::VideoOutPixelFormatInfo format {};
+	if (!Graphics::DecodeVideoOutPixelFormat(attributes.pixel_format, format) ||
+	    format.guest_format != Graphics::Prospero::BufferFormat::k8_8_8_8Srgb) {
+		return VIDEO_OUT_ERROR_INVALID_PIXEL_FORMAT;
+	}
+	return OK;
+}
+
+int VideoOutDriver::Impl::ValidateNeoFrame(int handle, int index, int flip_mode, uint64_t label,
+                                           uint64_t color_guest_va, uint32_t frame_width,
+                                           uint32_t frame_height) {
+	if (const int rc = NeoFramePortStatus(handle); rc != OK) {
+		return rc;
+	}
+	auto&             cfg = m_video_out_ctx[NeoMainHandle];
+	Common::LockGuard lock(cfg.mutex);
+	const int rc = ValidateNeoFrameTargetLocked(cfg, index, flip_mode, color_guest_va, frame_width,
+	                                            frame_height);
+	if (rc != OK) {
+		return rc;
+	}
+	return label == reinterpret_cast<uint64_t>(&cfg.labels[index])
+	           ? OK
+	           : VIDEO_OUT_ERROR_INVALID_ADDRESS;
+}
+
+static int EnqueueNeoFrameLocked(VideoOutConfig& cfg, int handle, int index, int64_t flip_arg,
+                                 uint64_t color_guest_va, uint32_t frame_width, uint32_t frame_height,
+                                 std::vector<uint8_t> rgba, uint64_t trace_frame_id,
+                                 std::optional<NeoWorldFrameCandidate> world_candidate = {}) {
+	if (cfg.neo_flips.size() >= VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRejected);
+		return VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
+	}
+
+	const auto submit_ptc = LibKernel::KernelGetProcessTimeCounter();
+	cfg.neo_flips.push_back(
+	    {index, flip_arg, submit_ptc, frame_width, frame_height, std::move(rgba), trace_frame_id,
+	     color_guest_va, world_candidate});
+	Common::NeoTrace::Event(
+	    "kyty", trace_frame_id, "videoout_enqueue",
+	    "{\"handle\":" + std::to_string(handle) + ",\"buffer_index\":" + std::to_string(index) +
+	        ",\"color_guest_va\":" + std::to_string(color_guest_va) +
+	        ",\"width\":" + std::to_string(frame_width) +
+	        ",\"height\":" + std::to_string(frame_height) +
+	        ",\"queue_depth\":" + std::to_string(cfg.neo_flips.size()) + "}");
+	cfg.flip_status.flipPendingNum++;
+	cfg.flip_status.gcQueueNum++;
+	cfg.flip_status.submitProcessTimeCounter = submit_ptc;
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRequested);
+	return OK;
+}
+
+int VideoOutDriver::Impl::SubmitNeoFrame(int handle, int index, int flip_mode, int64_t flip_arg,
+                                         uint64_t color_guest_va, uint32_t frame_width,
+                                         uint32_t frame_height, std::vector<uint8_t> rgba,
+                                         uint64_t trace_frame_id,
+                                         std::optional<NeoWorldFrameCandidate> world_candidate) {
+	if (const int rc = NeoFramePortStatus(handle); rc != OK) {
+		return rc;
+	}
+	auto&             cfg = m_video_out_ctx[NeoMainHandle];
+	Common::LockGuard lock(cfg.mutex);
+	if (const int rc = ValidateNeoFrameTargetLocked(cfg, index, flip_mode, color_guest_va,
+	                                                frame_width, frame_height);
+	    rc != OK) {
+		return rc;
+	}
+	if (rgba.size() != uint64_t {frame_width} * frame_height * 4u) {
+		return VIDEO_OUT_ERROR_INVALID_VALUE;
+	}
+	return EnqueueNeoFrameLocked(cfg, handle, index, flip_arg, color_guest_va, frame_width, frame_height,
+	                            std::move(rgba), trace_frame_id, world_candidate);
+}
+
+static constexpr uint32_t InitialRgb10Width = 3840;
+static constexpr uint32_t InitialRgb10Height = 2160;
+// A 64 KiB render-target tile for 4-byte pixels spans 128 x 128 pixels.
+static constexpr uint64_t InitialRgb10TiledBytes = uint64_t {InitialRgb10Width} * 2176u * 4u;
+
+static std::optional<NeoInitialRgb10Frame> DescribeNeoInitialRgb10FrameLocked(
+    const VideoOutConfig& cfg, int index, int flip_mode, uint64_t label) {
+	if (!cfg.opened || cfg.bus != VIDEO_OUT_BUS_TYPE_MAIN || cfg.master != nullptr ||
+	    cfg.slave_count != 0 || cfg.flip_status.count != 0 || cfg.flip_status.flipPendingNum != 0 ||
+	    !cfg.neo_flips.empty() || index != 0 || flip_mode != VIDEO_OUT_FLIP_MODE_VSYNC ||
+	    label != reinterpret_cast<uint64_t>(&cfg.labels[0])) {
+		return std::nullopt;
+	}
+	const auto& buffer = cfg.buffers[0];
+	if (!buffer.Occupied() || buffer.data_address == 0 || (buffer.data_address & 0xffffu) != 0 ||
+	    buffer.data_address > (uint64_t {1} << 48u) - InitialRgb10TiledBytes ||
+	    buffer.data_size != InitialRgb10TiledBytes || buffer.metadata_address != 0 ||
+	    buffer.metadata_size != 0) {
+		return std::nullopt;
+	}
+	const auto& group = cfg.groups[buffer.group_index];
+	const auto& attributes = group.attribute;
+	if (!group.occupied || group.category != VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED ||
+	    attributes.pixel_format != 0x8100000022000000ull || attributes.width != InitialRgb10Width ||
+	    attributes.height != InitialRgb10Height || attributes.tiling_mode != 0 ||
+	    attributes.pitch_in_pixel != 0 || attributes.option != 0 || attributes.dcc_control != 0 ||
+	    attributes.dcc_cb_register_clear_color != 0) {
+		return std::nullopt;
+	}
+	return NeoInitialRgb10Frame {buffer.data_address, buffer.data_size, attributes.width,
+	                             attributes.height, cfg.generation};
+}
+
+std::optional<NeoInitialRgb10Frame> VideoOutDriver::Impl::DescribeNeoInitialRgb10Frame(
+    int handle, int index, int flip_mode, uint64_t label) {
+	if (NeoFramePortStatus(handle) != OK) {
+		return std::nullopt;
+	}
+	auto&             cfg = m_video_out_ctx[NeoMainHandle];
+	Common::LockGuard lock(cfg.mutex);
+	return DescribeNeoInitialRgb10FrameLocked(cfg, index, flip_mode, label);
+}
+
+int VideoOutDriver::Impl::SubmitNeoInitialRgb10Frame(
+    int handle, int index, int flip_mode, int64_t flip_arg, uint64_t label,
+    const NeoInitialRgb10Frame& source, std::vector<uint8_t> rgba, uint64_t trace_frame_id) {
+	if (const int rc = NeoFramePortStatus(handle); rc != OK) {
+		return rc;
+	}
+	if (flip_arg != 1 || rgba.size() != uint64_t {InitialRgb10Width} * InitialRgb10Height * 4u ||
+	    !std::ranges::all_of(rgba, [](uint8_t byte) { return byte == 0; })) {
+		return VIDEO_OUT_ERROR_INVALID_VALUE;
+	}
+	auto&             cfg = m_video_out_ctx[NeoMainHandle];
+	Common::LockGuard lock(cfg.mutex);
+	const auto current = DescribeNeoInitialRgb10FrameLocked(cfg, index, flip_mode, label);
+	if (!current || *current != source) {
+		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+	}
+	return EnqueueNeoFrameLocked(cfg, handle, index, flip_arg, current->address, current->width, current->height,
+	                            std::move(rgba), trace_frame_id);
+}
+
+NeoLabelStatus VideoOutDriver::Impl::CheckNeoLabel(uint64_t address, int index) {
+	if (m_presenter != nullptr || index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) {
+		return NeoLabelStatus::Invalid;
+	}
+	auto&             cfg = m_video_out_ctx[NeoMainHandle];
+	Common::LockGuard lock(cfg.mutex);
+	if (!cfg.opened || address != reinterpret_cast<uint64_t>(&cfg.labels[index])) {
+		return NeoLabelStatus::Invalid;
+	}
+	const bool pending =
+	    std::any_of(cfg.neo_flips.begin(), cfg.neo_flips.end(),
+	                [index](const auto& request) { return request.index == index; });
+	return pending ? NeoLabelStatus::Pending : NeoLabelStatus::Complete;
+}
+
+bool VideoOutDriver::Impl::NeoOverlapsRegisteredBuffer(uint64_t address, uint64_t size) {
+	if (m_presenter != nullptr || size == 0) {
+		return false;
+	}
+	auto&             cfg = m_video_out_ctx[NeoMainHandle];
+	Common::LockGuard lock(cfg.mutex);
+	if (!cfg.opened) {
+		return false;
+	}
+	const auto overlaps = [address, size](uint64_t base, uint64_t bytes) {
+		return bytes != 0 && (address >= base ? address - base < bytes : base - address < size);
+	};
+	return overlaps(reinterpret_cast<uint64_t>(cfg.labels.data()), sizeof(cfg.labels)) ||
+	       std::ranges::any_of(cfg.buffers, [&](const auto& buffer) {
+		       return buffer.Occupied() &&
+		              (overlaps(buffer.data_address, buffer.data_size) ||
+		               overlaps(buffer.metadata_address, buffer.metadata_size));
+	       });
+}
+
+void VideoOutDriver::Impl::FlipNeoFrame() {
+	auto&             cfg = m_video_out_ctx[NeoMainHandle];
+	Common::LockGuard lock(cfg.mutex);
+	if (!cfg.opened || cfg.neo_flips.empty() || !IsFlipDueLocked(cfg)) {
+		return;
+	}
+	auto& request = cfg.neo_flips.front();
+	const NeoVideoOutHandoff handoff {request.color_guest_va, request.index, cfg.vblank_status.count,
+	                                  request.world_candidate};
+	if (!Graphics::WindowQueueNeoRgba8(request.width, request.height, std::move(request.rgba),
+	                                   request.trace_frame_id, handoff)) {
+		return;
+	}
+	CompleteGuestFlipLocked(cfg, request.index, request.flip_arg, request.submit_ptc,
+	                        FlipRequestSource::GpuEop);
+	cfg.neo_flips.pop_front();
 }
 
 int VideoOutDriver::Impl::SetFlipMaster(int slave_handle, int master_handle) {
@@ -819,23 +1157,27 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		total_wait -= frame_begin - sleep_begin;
 
 		VblankBegin();
-		bool presented = m_flip_queue.Flip();
-		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
-			if (!m_presenter.PresentLastFrame()) {
-				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
-			}
-			presented = true;
-		}
-		if (!presented && total_wait.count() < 0) {
-			bool any_open = false;
-			{
-				Common::LockGuard lock(m_mutex);
-				for (int handle = 1; handle < VIDEO_OUT_NUM_MAX; handle++) {
-					any_open |= m_video_out_ctx[handle].opened;
+		if (m_presenter == nullptr) {
+			FlipNeoFrame();
+		} else {
+			bool presented = m_flip_queue->Flip();
+			if (!presented && m_presenter->NeedsSystemOverlayRefresh()) {
+				if (!m_presenter->PresentLastFrame()) {
+					m_presenter->Present(m_presenter->PrepareBlankFrame(width, height, true));
 				}
+				presented = true;
 			}
-			if (!any_open) {
-				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
+			if (!presented && total_wait.count() < 0) {
+				bool any_open = false;
+				{
+					Common::LockGuard lock(m_mutex);
+					for (int handle = 1; handle < VIDEO_OUT_NUM_MAX; handle++) {
+						any_open |= m_video_out_ctx[handle].opened;
+					}
+				}
+				if (!any_open) {
+					m_presenter->Present(m_presenter->PrepareBlankFrame(width, height, true));
+				}
 			}
 		}
 		VblankEnd();
@@ -1163,17 +1505,8 @@ bool FlipQueue::Flip() {
 			it++->state = RequestState::Ready;
 			continue;
 		}
-		auto& r = *it;
-		r.cfg->flip_vblank = r.cfg->vblank_status.count;
-		r.cfg->flip_status.count++;
-		r.cfg->flip_status.processTime              = LibKernel::KernelGetProcessTime();
-		r.cfg->flip_status.processTimeCounter       = LibKernel::KernelGetProcessTimeCounter();
-		r.cfg->flip_status.submitProcessTimeCounter = r.submit_ptc;
-		r.cfg->flip_status.flipArg                  = r.flip_arg;
-		r.cfg->flip_status.currentBuffer            = r.index;
-		r.cfg->flip_status.flipPendingNum--;
-		r.cfg->flip_status.gcQueueNum -= r.source == FlipRequestSource::GpuEop;
-		TriggerVideoOutEvents(*r.cfg, VideoOutEventKind::Flip, reinterpret_cast<void*>(r.flip_arg));
+		const auto& r = *it;
+		CompleteGuestFlipLocked(*r.cfg, r.index, r.flip_arg, r.submit_ptc, r.source);
 		it = m_requests.erase(it);
 	}
 	m_done_cond_var.SignalAll();
@@ -1406,7 +1739,10 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 		    .data_address     = data_address,
 		    .metadata_address = metadata_address,
 		});
-		(void)group.ImageInfo(registrations.back());
+		auto&      registration      = registrations.back();
+		const auto info              = group.ImageInfo(registration);
+		registration.data_size      = info.data.size;
+		registration.metadata_size = info.metadata.range.size;
 	}
 
 	Common::LockGuard lock(ctx->mutex);
@@ -1466,9 +1802,11 @@ KYTY_SYSV_ABI int VideoOutSubmitChangeBufferAttribute2(int handle, int set_index
 	    .category  = current.category,
 	    .occupied  = true,
 	};
-	for (const auto& buffer: ctx->buffers) {
+	for (auto& buffer: ctx->buffers) {
 		if (buffer.group_index == set_index) {
-			(void)replacement.ImageInfo(buffer);
+			const auto info      = replacement.ImageInfo(buffer);
+			buffer.data_size     = info.data.size;
+			buffer.metadata_size = info.metadata.range.size;
 		}
 	}
 	ctx->groups[set_index] = replacement;
@@ -1507,7 +1845,15 @@ KYTY_SYSV_ABI int VideoOutUnregisterBuffers(int handle, int set_index) {
 KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64_t flip_arg) {
 	PRINT_NAME();
 
-	auto&     driver     = DriverState();
+	auto& driver    = DriverState();
+	auto* presenter = driver.VulkanPresenter();
+	if (presenter == nullptr) {
+		if (Config::NeoVerboseEnabled()) {
+			LOGF("Neo CPU flip has no completed native frame: handle=%d index=%d mode=%d\n",
+			     handle, index, flip_mode);
+		}
+		return VIDEO_OUT_ERROR_UNSUPPORTED_OPERATION;
+	}
 	uint64_t  request_id = 0;
 	const int result     = ReserveFlipRequest(driver, handle, index, flip_mode, flip_arg,
 	                                          FlipRequestSource::Cpu, request_id);
@@ -1517,7 +1863,7 @@ KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64
 	if (result != OK) {
 		return result;
 	}
-	driver.Renderer().GetGpu().SubmitFlipPreparation(request_id);
+	presenter->Renderer().GetGpu().SubmitFlipPreparation(request_id);
 
 	return OK;
 }

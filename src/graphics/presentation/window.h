@@ -4,11 +4,23 @@
 #include "common/abi.h"
 #include "common/common.h"
 
+#include <vector>
+
+namespace Libs::VideoOut {
+struct NeoVideoOutHandoff;
+}
+
 namespace Libs::Graphics {
 
 class Presenter;
 
 [[nodiscard]] Presenter& WindowInit(uint32_t width, uint32_t height);
+void                     WindowInitNeo(uint32_t width, uint32_t height);
+// On success the window takes ownership of the tightly packed, top-down RGBA8 frame.
+[[nodiscard]] bool       WindowQueueNeoRgba8(uint32_t width, uint32_t height,
+                                             std::vector<uint8_t>&& pixels,
+                                             uint64_t trace_frame_id,
+                                             const VideoOut::NeoVideoOutHandoff& handoff);
 void                     WindowRun();
 void                     WindowShutdown();
 

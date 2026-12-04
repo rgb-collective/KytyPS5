@@ -6,13 +6,18 @@
 #include "emulator.h"
 #include "kytyGitVersion.h"
 
+#if KYTY_ENABLE_NEO_RENDERER
+#include "graphics/neoRenderer.h"
+#endif
+
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
-#include <string_view>
-#include <vector>
 #include <magic_enum.hpp>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace Common;
 using namespace Emulator;
@@ -47,6 +52,10 @@ static void PrintUsage() {
 	    "  --present-mode <value>               Fifo, Mailbox, or Immediate. Default: Mailbox.\n");
 	::printf(
 	    "  --gpu <index>                        Vulkan physical device index. Default: auto.\n");
+	::printf("  --renderer <vulkan|neo>              Select the renderer. Default: vulkan.\n");
+	::printf("  --neo-render-node <path>             AMD render node for Neo. Default: auto.\n");
+	::printf("  --neo-diagnostic                     Run the Neo GPU diagnostic without a game.\n");
+	::printf("  --neo-verbose                        Log Neo draws, dispatches, and guest packets.\n");
 	::printf("  --fullscreen                         Run in borderless desktop fullscreen.\n");
 	::printf("  --hdr                                Enable HDR10 output when supported.\n");
 	::printf(
@@ -194,6 +203,7 @@ struct Flag {
 };
 
 static constexpr Flag FLAGS[] = {
+    {"--neo-verbose", &ConfigOptions::neo_verbose},
     {"--rd", &ConfigOptions::renderdoc_enabled},
     {"--fullscreen", &ConfigOptions::fullscreen_enabled},
     {"--audio-3d", &ConfigOptions::audio_3d_enabled},
@@ -233,7 +243,8 @@ static constexpr Flag FLAGS[] = {
 #endif
 };
 
-static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_help) {
+static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_help,
+                      bool& neo_diagnostic) {
 	show_help = false;
 
 	for (int i = 1; i < argc; i++) {
@@ -242,6 +253,10 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 
 		if (arg == "--help" || arg == "-h") {
 			show_help = true;
+			continue;
+		}
+		if (arg == "--neo-diagnostic") {
+			neo_diagnostic = true;
 			continue;
 		}
 
@@ -412,6 +427,17 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid gpu index: %s\n", value.c_str());
 				return false;
 			}
+		} else if (arg == "--renderer") {
+			if (!ParseEnum(value, options.config.renderer_backend)) {
+				::fprintf(stderr, "invalid renderer: %s (expected vulkan or neo)\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--neo-render-node") {
+			if (value.empty()) {
+				::fprintf(stderr, "--neo-render-node requires a device path\n");
+				return false;
+			}
+			options.config.neo_render_node = std::move(value);
 		} else if (arg == "--vblank-frequency") {
 			if (!ParseUint32(value, options.config.vblank_frequency)) {
 				::printf("invalid vblank frequency: %s\n", value.c_str());
@@ -465,7 +491,7 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		options.config.vulkan_validation_enabled = true;
 	}
 
-	return show_help || (!options.app0_dir.empty() && !options.elf.empty());
+	return show_help || neo_diagnostic || (!options.app0_dir.empty() && !options.elf.empty());
 }
 
 static int Main(int argc, char* argv[]) {
@@ -473,13 +499,14 @@ static int Main(int argc, char* argv[]) {
 
 	RunOptions options;
 	bool       show_help = false;
+	bool       neo_diagnostic = false;
 
 	if (argc < 2) {
 		PrintUsage();
 		return 0;
 	}
 
-	if (!ParseArgs(argc, argv, options, show_help)) {
+	if (!ParseArgs(argc, argv, options, show_help, neo_diagnostic)) {
 		PrintUsage();
 		return 1;
 	}
@@ -487,6 +514,34 @@ static int Main(int argc, char* argv[]) {
 	if (show_help) {
 		PrintUsage();
 		return 0;
+	}
+
+	const bool neo = options.config.renderer_backend == Config::RendererBackend::Neo;
+	if (!neo && options.config.neo_verbose) {
+		::fprintf(stderr, "--neo-verbose requires --renderer neo\n");
+		return 1;
+	}
+	if (!neo && (neo_diagnostic || !options.config.neo_render_node.empty())) {
+		::fprintf(stderr, "--neo-diagnostic and --neo-render-node require --renderer neo\n");
+		return 1;
+	}
+	if (neo) {
+#if KYTY_ENABLE_NEO_RENDERER
+		if (neo_diagnostic && options.app0_dir.empty() && options.elf.empty()) {
+			Config::Initialize();
+			Config::Load(options.config);
+			const int result = Libs::Graphics::RunNeoRendererDiagnostic();
+			Config::Shutdown();
+			return result;
+		}
+		if (neo_diagnostic) {
+			::fprintf(stderr, "--neo-diagnostic cannot be combined with guest execution\n");
+			return 1;
+		}
+#else
+		::fprintf(stderr, "Neo renderer is not enabled in this build (KYTY_ENABLE_NEO_RENDERER)\n");
+		return 1;
+#endif
 	}
 
 	Run(options);

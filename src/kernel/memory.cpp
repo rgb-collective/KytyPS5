@@ -806,6 +806,121 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
+static bool IsGuestMemoryAccessibleLocked(uint64_t vaddr, uint64_t size,
+                                          VirtualMemory::Mode access) {
+	std::vector<VirtualRanges::Range> ranges;
+	if (g_virtual_ranges == nullptr || !g_virtual_ranges->QuerySpan(vaddr, size, &ranges)) {
+		return false;
+	}
+	for (const auto& range: ranges) {
+		VirtualMemory::Mode mode {};
+		if (!IsCommittedRangeType(range.type) ||
+		    !DecodeMemoryProtection(range.protection, &mode) ||
+		    (static_cast<uint32_t>(mode) & static_cast<uint32_t>(access)) == 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool TryCopyGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
+	if (g_gpu_resources != nullptr || data == nullptr) {
+		return false;
+	}
+	std::shared_lock state(g_memory_state_mutex);
+	if (!IsGuestMemoryAccessibleLocked(vaddr, size, VirtualMemory::Mode::Read)) {
+		return false;
+	}
+	std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
+	return true;
+}
+
+bool TryCopyToGuestMemory(uint64_t vaddr, const void* data, uint64_t size) {
+	if (g_gpu_resources != nullptr || data == nullptr) {
+		return false;
+	}
+	std::shared_lock state(g_memory_state_mutex);
+	if (!IsGuestMemoryAccessibleLocked(vaddr, size, VirtualMemory::Mode::Write)) {
+		return false;
+	}
+	std::memcpy(reinterpret_cast<void*>(vaddr), data, size);
+	return true;
+}
+
+bool TryCopyToGuestMemory(std::span<const GuestMemoryWrite> writes) {
+	if (g_gpu_resources != nullptr || writes.empty()) {
+		return false;
+	}
+	std::unique_lock state(g_memory_state_mutex);
+	for (const auto& write: writes) {
+		if (write.data == nullptr ||
+		    !IsGuestMemoryAccessibleLocked(write.address, write.size, VirtualMemory::Mode::Write)) {
+			return false;
+		}
+	}
+	for (const auto& write: writes) {
+		std::memcpy(reinterpret_cast<void*>(write.address), write.data, write.size);
+	}
+	return true;
+}
+
+bool CheckGuestMemoryRange(uint64_t vaddr, uint64_t size, bool writable) {
+	if (g_gpu_resources != nullptr) {
+		return false;
+	}
+	const auto access = writable ? VirtualMemory::Mode::Write : VirtualMemory::Mode::Read;
+	std::shared_lock state(g_memory_state_mutex);
+	return IsGuestMemoryAccessibleLocked(vaddr, size, access);
+}
+
+static bool IsAlignedGuestMemoryWord(uint64_t vaddr, uint64_t size) {
+	return (size == sizeof(uint32_t) || size == sizeof(uint64_t)) && (vaddr & (size - 1)) == 0;
+}
+
+bool CheckGuestMemoryWord(uint64_t vaddr, uint64_t size, bool writable) {
+	return IsAlignedGuestMemoryWord(vaddr, size) && CheckGuestMemoryRange(vaddr, size, writable);
+}
+
+bool TryLoadGuestMemoryWord(uint64_t vaddr, void* data, uint64_t size) {
+	if (g_gpu_resources != nullptr || data == nullptr || !IsAlignedGuestMemoryWord(vaddr, size)) {
+		return false;
+	}
+	std::shared_lock state(g_memory_state_mutex);
+	if (!IsGuestMemoryAccessibleLocked(vaddr, size, VirtualMemory::Mode::Read)) {
+		return false;
+	}
+	if (size == sizeof(uint32_t)) {
+		const auto value =
+		    std::atomic_ref(*reinterpret_cast<uint32_t*>(vaddr)).load(std::memory_order_acquire);
+		std::memcpy(data, &value, sizeof(value));
+	} else {
+		const auto value =
+		    std::atomic_ref(*reinterpret_cast<uint64_t*>(vaddr)).load(std::memory_order_acquire);
+		std::memcpy(data, &value, sizeof(value));
+	}
+	return true;
+}
+
+bool TryStoreGuestMemory(uint64_t vaddr, const void* data, uint64_t size) {
+	if (g_gpu_resources != nullptr || data == nullptr || !IsAlignedGuestMemoryWord(vaddr, size)) {
+		return false;
+	}
+	std::shared_lock state(g_memory_state_mutex);
+	if (!IsGuestMemoryAccessibleLocked(vaddr, size, VirtualMemory::Mode::Write)) {
+		return false;
+	}
+	if (size == sizeof(uint32_t)) {
+		uint32_t value;
+		std::memcpy(&value, data, sizeof(value));
+		std::atomic_ref(*reinterpret_cast<uint32_t*>(vaddr)).store(value, std::memory_order_release);
+	} else {
+		uint64_t value;
+		std::memcpy(&value, data, sizeof(value));
+		std::atomic_ref(*reinterpret_cast<uint64_t*>(vaddr)).store(value, std::memory_order_release);
+	}
+	return true;
+}
+
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
@@ -856,7 +971,9 @@ void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 }
 
 void InvalidateMemory(uint64_t vaddr, uint64_t size) {
-	if (size == 0) {
+	// Without Vulkan's persistent caches, backing writes are visible to the next guest
+	// submission. Neo takes a fresh copy of the checked backing range for any work it accepts.
+	if (size == 0 || g_gpu_resources == nullptr) {
 		return;
 	}
 	(void)GetGpuResources().InvalidateMemory(vaddr, size);

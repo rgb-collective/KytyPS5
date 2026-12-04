@@ -817,8 +817,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
 	// The guest records match Vulkan's indirect commands byte for byte.
 	EXIT_NOT_IMPLEMENTED((stride_in_bytes & 3u) != 0 ||
-	                     stride_in_bytes < (indexed ? sizeof(vk::DrawIndexedIndirectCommand)
-	                                                : sizeof(vk::DrawIndirectCommand)));
+	                     stride_in_bytes < (indexed ? sizeof(Pm4::DrawIndexedIndirectCommand)
+	                                                : sizeof(Pm4::DrawIndirectCommand)));
 
 	const auto draw_count = count_addr == nullptr
 	                            ? max_count_or_count
@@ -832,7 +832,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	const auto args_addr = m_draw_indirect_args_base_addr + data_offset;
 	// NUM_INSTANCES keeps the last draw's instance count.
 	m_num_instances_addr = args_addr + static_cast<uint64_t>(draw_count - 1) * stride_in_bytes +
-	                       offsetof(vk::DrawIndirectCommand, instanceCount);
+	                       offsetof(Pm4::DrawIndirectCommand, instance_count);
 	// The GPU reads the records if the shaders allow; the VS prolog removes Vulkan's bases
 	// from the index VGPRs and copies them only to the user SGPRs the packet patches.
 	DrawIndirectArgs records {args_addr, draw_count, stride_in_bytes};
@@ -853,25 +853,26 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	for (uint32_t i = 0; i < draw_count; i++) {
 		const auto addr = args_addr + static_cast<uint64_t>(i) * stride_in_bytes;
 		if (!indexed) {
-			const auto& args = *reinterpret_cast<const vk::DrawIndirectCommand*>(addr);
-			PatchIndirectDrawOffsets(*this, registers, args.firstVertex, args.firstInstance, 0, i);
-			executor.DrawAuto(CurrentBuffer(), {.vertex_count   = args.vertexCount,
-			                                    .instance_count = args.instanceCount,
-			                                    .first_vertex   = args.firstVertex,
-			                                    .first_instance = args.firstInstance,
+			const auto& args = *reinterpret_cast<const Pm4::DrawIndirectCommand*>(addr);
+			PatchIndirectDrawOffsets(*this, registers, args.first_vertex, args.first_instance, 0,
+			                         i);
+			executor.DrawAuto(CurrentBuffer(), {.vertex_count   = args.vertex_count,
+			                                    .instance_count = args.instance_count,
+			                                    .first_vertex   = args.first_vertex,
+			                                    .first_instance = args.first_instance,
 			                                    .offset_source  = DrawOffsetSource::IndirectArgs});
 			continue;
 		}
 
-		const auto& args = *reinterpret_cast<const vk::DrawIndexedIndirectCommand*>(addr);
-		PatchIndirectDrawOffsets(*this, registers, static_cast<uint32_t>(args.vertexOffset),
-		                         args.firstInstance, args.firstIndex, i);
-		executor.DrawIndex(CurrentBuffer(), {.index_count = std::min(args.indexCount, max_indices),
-		                                     .index_addr  = IndexAddress(args.firstIndex),
-		                                     .instance_count      = args.instanceCount,
+		const auto& args = *reinterpret_cast<const Pm4::DrawIndexedIndirectCommand*>(addr);
+		PatchIndirectDrawOffsets(*this, registers, static_cast<uint32_t>(args.vertex_offset),
+		                         args.first_instance, args.first_index, i);
+		executor.DrawIndex(CurrentBuffer(), {.index_count = std::min(args.index_count, max_indices),
+		                                     .index_addr  = IndexAddress(args.first_index),
+		                                     .instance_count      = args.instance_count,
 		                                     .index_type_and_size = m_index_type_and_size,
-		                                     .base_vertex         = args.vertexOffset,
-		                                     .first_instance      = args.firstInstance,
+		                                     .base_vertex         = args.vertex_offset,
+		                                     .first_instance      = args.first_instance,
 		                                     .offset_source = DrawOffsetSource::IndirectArgs});
 	}
 }
@@ -891,7 +892,7 @@ void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
-		vk::DispatchIndirectCommand args;
+		Pm4::DispatchIndirectCommand args;
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 		DispatchDirect(args.x, args.y, args.z, mode);
 		return;

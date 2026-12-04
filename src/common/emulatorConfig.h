@@ -26,6 +26,8 @@ enum class LogDirection { Silent, Console, File };
 
 enum class PresentMode { Fifo, Mailbox, Immediate };
 
+enum class RendererBackend { Vulkan, Neo };
+
 enum class PssrUpscaler { Linear, DLSS, FSR };
 
 // Values are the speaker types games read.
@@ -65,6 +67,9 @@ struct ConfigOptions {
 	// 0 shares player 1 with the first gamepad; 1..MAX_PLAYERS dedicates that player to the keyboard.
 	uint32_t               keyboard_player                = 0;
 	PresentMode            present_mode                = PresentMode::Mailbox;
+	RendererBackend        renderer_backend            = RendererBackend::Vulkan;
+	std::string            neo_render_node;
+	bool                   neo_verbose = false;
 	int32_t                gpu_index                   = -1;
 	bool                   fullscreen_enabled          = false;
 	bool                   hdr_enabled                 = false;
@@ -141,6 +146,9 @@ int      GetPlayerFromUserId(int32_t user_id);
 // Players after the first are guests: they have no profile, trophies or NP account.
 bool     IsGuestUserId(int32_t user_id);
 PresentMode GetPresentMode();
+RendererBackend GetRendererBackend();
+const std::string& GetNeoRenderNode();
+bool NeoVerboseEnabled();
 int32_t GetGpuIndex();
 bool     FullscreenEnabled();
 bool     HdrEnabled();

@@ -4,6 +4,10 @@
 #include "common/abi.h"
 #include "common/common.h"
 
+#include <array>
+#include <optional>
+#include <span>
+
 namespace Common {
 class File;
 } // namespace Common
@@ -18,6 +22,67 @@ class File;
 #define KYTY_PM4_LEN(cmd_id) ((((cmd_id) >> 16u) & 0x3fffu) + 2u)
 
 namespace Libs::Graphics::Pm4 {
+
+// Records addressed by the guest indirect draw and dispatch packets.
+struct DrawIndirectCommand {
+	uint32_t vertex_count;
+	uint32_t instance_count;
+	uint32_t first_vertex;
+	uint32_t first_instance;
+};
+
+struct DrawIndexedIndirectCommand {
+	uint32_t index_count;
+	uint32_t instance_count;
+	uint32_t first_index;
+	int32_t  vertex_offset;
+	uint32_t first_instance;
+};
+
+struct DispatchIndirectCommand {
+	uint32_t x;
+	uint32_t y;
+	uint32_t z;
+};
+
+struct DirectDispatch {
+	// The initiator determines whether these are group or thread counts.
+	std::array<uint32_t, 3> counts;
+	uint32_t                initiator;
+};
+
+// Decode one DISPATCH_DIRECT header and its payload, which may be followed by other packets.
+[[nodiscard]] std::optional<DirectDispatch> DecodeDispatchDirect(uint32_t                  header,
+                                                                 std::span<const uint32_t> payload);
+
+struct GuestComputeDispatch {
+	uint64_t                program_guest_va;
+	uint64_t                output_guest_va;
+	std::array<uint32_t, 3> groups;
+	std::array<uint32_t, 3> threads;
+	uint32_t                initiator;
+	uint32_t                rsrc1;
+	uint32_t                rsrc2;
+	uint32_t                rsrc3;
+};
+
+struct GuestComputeDecodeError {
+	size_t                  packet_offset = 0;
+	uint32_t                packet_header = 0;
+	const char*             packet_name   = "<none>";
+	const char*             reason        = "";
+	std::optional<uint32_t> register_offset;
+};
+
+// Preflight the single-dispatch subset with an output pointer in user SGPRs 0 and 1.
+// Return only guest addresses and state. The backend must validate the program and its mappings.
+[[nodiscard]] std::optional<GuestComputeDispatch>
+DecodeGuestComputeDispatch(std::span<const uint32_t> commands,
+                           GuestComputeDecodeError* error = nullptr);
+
+static_assert(sizeof(DrawIndirectCommand) == 4 * sizeof(uint32_t));
+static_assert(sizeof(DrawIndexedIndirectCommand) == 5 * sizeof(uint32_t));
+static_assert(sizeof(DispatchIndirectCommand) == 3 * sizeof(uint32_t));
 
 constexpr uint32_t PacketSizeDw(uint32_t header) {
 	return (header & 0x3fffff00u) == 0x3fff1000u ? 1u : KYTY_PM4_LEN(header);
@@ -808,9 +873,12 @@ constexpr uint32_t COMPUTE_PGM_RSRC1_WGP_MODE_MASK      = 0x1;
 constexpr uint32_t COMPUTE_PGM_RSRC1_FWD_PROGRESS_SHIFT = 31;
 constexpr uint32_t COMPUTE_PGM_RSRC1_FWD_PROGRESS_MASK  = 0x1;
 
+constexpr uint32_t COMPUTE_DISPATCH_INITIATOR_COMPUTE_SHADER_EN     = 1u << 0u;
+constexpr uint32_t COMPUTE_DISPATCH_INITIATOR_FORCE_START_AT_000    = 1u << 2u;
 constexpr uint32_t COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS = 1u << 5u;
-constexpr uint32_t COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT = 15;
-constexpr uint32_t COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_MASK  = 0x1;
+constexpr uint32_t COMPUTE_DISPATCH_INITIATOR_ORDER_MODE            = 1u << 6u;
+constexpr uint32_t COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT       = 15;
+constexpr uint32_t COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_MASK        = 0x1;
 
 [[nodiscard]] constexpr uint8_t ComputeWaveSize(uint32_t dispatch_initiator) {
 	return ((dispatch_initiator >> COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT) &

@@ -1779,7 +1779,38 @@ void TestCopySparseMemoryMappings() {
 		std::memset(reinterpret_cast<void*>(base + page * SceKernelPageSize), values[page],
 		            SceKernelPageSize);
 	}
+	const auto edge = base + SceKernelPageSize - 1;
+	std::array<uint8_t, 2> adjacent {};
+	Check(test, TryCopyGuestMemory(edge, adjacent.data(), adjacent.size()) &&
+	                adjacent[0] == values[0] && adjacent[1] == values[1],
+	      "strict guest copy failed across adjacent shared and private mappings");
+	const auto hole = base + 2 * SceKernelPageSize - 1;
+	Check(test, !TryCopyGuestMemory(hole, adjacent.data(), adjacent.size()) &&
+	                adjacent[0] == values[0] && adjacent[1] == values[1],
+	      "strict guest copy accepted a hole or partially changed the destination");
+	constexpr uint64_t label_value = 0x21dcf110a17f346a;
+	const uint64_t label = base + SceKernelPageSize + sizeof(label_value);
+	uint64_t observed = 0;
+	Check(test, TryStoreGuestMemory(label, &label_value, sizeof(label_value)) &&
+	                TryLoadGuestMemoryWord(label, &observed, sizeof(observed)) &&
+	                observed == label_value,
+	      "guest GPU label store or load failed on aligned writable memory");
+	Check(test, !TryStoreGuestMemory(label + 1, &label_value, sizeof(label_value)) &&
+	                !TryLoadGuestMemoryWord(label + 1, &observed, sizeof(observed)) &&
+	                observed == label_value,
+	      "guest GPU label access allowed an unaligned range");
+	constexpr uint64_t replacement = 17;
+	const std::array writes {GuestMemoryWrite {label, &replacement, sizeof(replacement)},
+	                         GuestMemoryWrite {hole, &replacement, sizeof(replacement)}};
+	Check(test, !TryCopyToGuestMemory(writes) &&
+	                TryLoadGuestMemoryWord(label, &observed, sizeof(observed)) &&
+	                observed == label_value,
+	      "guest memory write group modified its first range after the second failed");
+	std::memset(reinterpret_cast<void*>(label), values[1], sizeof(label_value));
 	CheckOk(test, KernelMprotect(shared, SceKernelPageSize, 0), "protect shared first page");
+	Check(test, !TryCopyGuestMemory(edge, adjacent.data(), adjacent.size()) &&
+	                adjacent[0] == values[0] && adjacent[1] == values[1],
+	      "strict guest copy accepted inaccessible memory or changed the destination");
 	constexpr uint64_t prefix = 29, suffix = 17, copied = size - prefix - suffix;
 	std::vector<uint8_t> bytes(copied + 2, 0x55);
 	Check(test, !TryReadSparseBacking(base + prefix, bytes.data() + 1, copied) &&

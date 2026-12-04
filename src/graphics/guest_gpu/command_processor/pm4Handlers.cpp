@@ -448,14 +448,12 @@ KYTY_CP_OP_PARSER(CpOpAcquireMem) {
 KYTY_CP_OP_PARSER(CpOpDispatchDirect) {
 	KYTY_PROFILER_FUNCTION();
 
-	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 5u);
+	EXIT_NOT_IMPLEMENTED(dw < 5u);
+	const auto dispatch = Pm4::DecodeDispatchDirect(cmd_id, std::span {buffer, dw - 1u});
+	EXIT_NOT_IMPLEMENTED(!dispatch.has_value());
 
-	uint32_t thread_group_x = buffer[0];
-	uint32_t thread_group_y = buffer[1];
-	uint32_t thread_group_z = buffer[2];
-	uint32_t mode           = buffer[3];
-
-	cp.DispatchDirect(thread_group_x, thread_group_y, thread_group_z, mode);
+	const auto [x, y, z] = dispatch->counts;
+	cp.DispatchDirect(x, y, z, dispatch->initiator);
 
 	return KYTY_PM4_LEN(cmd_id) - 1;
 }
@@ -758,7 +756,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	// draw the records of a multi-draw without a draw index.
 	constexpr uint32_t packet_dw = 5;
 	const uint32_t     record_size =
-	    indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand);
+	    indexed ? sizeof(Pm4::DrawIndexedIndirectCommand) : sizeof(Pm4::DrawIndirectCommand);
 	uint32_t count = 1;
 	for (uint32_t at = 4; at + packet_dw < dw; at += packet_dw, count++) {
 		const auto* next = buffer + at;

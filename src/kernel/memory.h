@@ -5,6 +5,12 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+<<<<<<< Updated upstream
+=======
+#include <functional>
+#include <span>
+
+>>>>>>> Stashed changes
 namespace Libs::Graphics {
 class RenderContext;
 enum class PageFaultAccess;
@@ -137,6 +143,21 @@ int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int 
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
+// Copies a fully committed, host-readable guest range while its mappings are stable.
+// Only usable when the Vulkan page tracker is inactive.
+[[nodiscard]] bool TryCopyGuestMemory(uint64_t vaddr, void* data, uint64_t size);
+[[nodiscard]] bool TryCopyToGuestMemory(uint64_t vaddr, const void* data, uint64_t size);
+struct GuestMemoryWrite {
+	uint64_t    address;
+	const void* data;
+	uint64_t    size;
+};
+[[nodiscard]] bool TryCopyToGuestMemory(std::span<const GuestMemoryWrite> writes);
+[[nodiscard]] bool CheckGuestMemoryRange(uint64_t vaddr, uint64_t size, bool writable);
+// Reads or writes one aligned 32- or 64-bit GPU label with acquire or release ordering.
+[[nodiscard]] bool CheckGuestMemoryWord(uint64_t vaddr, uint64_t size, bool writable);
+[[nodiscard]] bool TryLoadGuestMemoryWord(uint64_t vaddr, void* data, uint64_t size);
+[[nodiscard]] bool TryStoreGuestMemory(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
 // A buffer readback is needed only for GPU-written bytes in the requested range.

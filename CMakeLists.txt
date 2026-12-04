@@ -56,6 +56,33 @@ include("${KYTY_SOURCE_DIR}/utils.cmake")
 include(CTest)
 
 option(KYTY_ENABLE_CLANG_TIDY "Run clang-tidy checks during builds" OFF)
+option(KYTY_ENABLE_NEO_RENDERER "Build the experimental native Neo renderer" OFF)
+set(KYTY_NEO_SOURCE_DIR "" CACHE PATH "Neo source checkout (next to amd-direct)")
+
+if(KYTY_ENABLE_NEO_RENDERER)
+	if(NOT LINUX OR CMAKE_CROSSCOMPILING OR
+	   NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+		message(FATAL_ERROR "The Neo renderer requires a native Linux x86-64 build")
+	endif()
+	if(NOT EXISTS "${KYTY_NEO_SOURCE_DIR}/crates/neo-renderer/Cargo.toml")
+		message(FATAL_ERROR "Set KYTY_NEO_SOURCE_DIR to the checkout containing the neo-renderer crate")
+	endif()
+	find_program(KYTY_CARGO cargo REQUIRED)
+	find_library(KYTY_LIBDRM drm REQUIRED)
+	find_library(KYTY_LIBDRM_AMDGPU drm_amdgpu REQUIRED)
+	set(KYTY_NEO_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/neo-cargo")
+	set(KYTY_NEO_LIB "${KYTY_NEO_TARGET_DIR}/release/libneo_renderer.a")
+	add_custom_target(kyty_neo_renderer_build
+		COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${KYTY_NEO_TARGET_DIR}"
+			"${KYTY_CARGO}" build --locked --release -p neo-renderer
+		WORKING_DIRECTORY "${KYTY_NEO_SOURCE_DIR}"
+		BYPRODUCTS "${KYTY_NEO_LIB}"
+		COMMENT "Build the Neo renderer static library"
+		VERBATIM)
+	add_library(kyty_neo_renderer STATIC IMPORTED)
+	set_target_properties(kyty_neo_renderer PROPERTIES IMPORTED_LOCATION "${KYTY_NEO_LIB}")
+	add_dependencies(kyty_neo_renderer kyty_neo_renderer_build)
+endif()
 
 set(KYTY_BUILD_ORIGIN "Source" CACHE STRING "Build provenance shown in diagnostics")
 set_property(CACHE KYTY_BUILD_ORIGIN PROPERTY STRINGS Source Official Fork)
@@ -402,6 +429,13 @@ if(LINUX)
 	list(APPEND kyty_emulator_link_libraries m ${CMAKE_DL_LIBS} Threads::Threads)
 endif()
 
+if(KYTY_ENABLE_NEO_RENDERER)
+	target_link_libraries(kyty_neo_renderer INTERFACE
+		"${KYTY_LIBDRM_AMDGPU}" "${KYTY_LIBDRM}" libzstd_static
+		Threads::Threads ${CMAKE_DL_LIBS} m rt util)
+	list(APPEND kyty_emulator_link_libraries kyty_neo_renderer)
+endif()
+
 set(inc_headers
 	${KYTY_SOURCE_DIR}
 	${KYTY_THIRD_PARTY_DIR}/VulkanMemoryAllocator/include
@@ -413,6 +447,10 @@ set(inc_headers
 	${KYTY_THIRD_PARTY_DIR}/stb
 	${KYTY_THIRD_PARTY_DIR}/ffx-api
 )
+
+if(KYTY_ENABLE_NEO_RENDERER)
+	list(APPEND inc_headers "${KYTY_NEO_SOURCE_DIR}/crates/neo-renderer/include")
+endif()
 
 if (KYTY_CLANG_CL)
 	list(APPEND kyty_emulator_link_libraries winpthread)
@@ -464,6 +502,11 @@ target_link_libraries(scalar_provenance_tests fmt::fmt xbyak::xbyak)
 target_include_directories(scalar_provenance_tests PRIVATE ${inc_headers})
 
 add_executable(build_flags_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BuildFlagsTests.cpp")
+
+add_executable(neo_graphics_preflight_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NeoGraphicsPreflightTests.cpp")
+target_link_libraries(neo_graphics_preflight_tests kyty_test_gtest)
+target_include_directories(neo_graphics_preflight_tests PRIVATE ${inc_headers})
 
 add_executable(page_manager_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PageManagerTests.cpp"

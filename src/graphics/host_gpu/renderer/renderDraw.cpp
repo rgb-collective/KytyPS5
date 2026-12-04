@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -47,6 +48,10 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+// The Vulkan fast path consumes records straight from guest GPU memory.
+static_assert(sizeof(Pm4::DrawIndirectCommand) == sizeof(vk::DrawIndirectCommand));
+static_assert(sizeof(Pm4::DrawIndexedIndirectCommand) == sizeof(vk::DrawIndexedIndirectCommand));
 
 std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
 	                                           const ShaderVertexInputInfo& vs_input_info) {

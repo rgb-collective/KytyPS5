@@ -54,6 +54,10 @@ GuestGpu& RenderContext::GetGpu() const {
 	return *m_gpu;
 }
 
+GuestGpuSubmission& RenderContext::GetGuestSubmission() const {
+	return GetGpu();
+}
+
 VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	EXIT_IF(m_video_out == nullptr);
 	return *m_video_out;

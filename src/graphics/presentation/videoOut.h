@@ -8,6 +8,8 @@
 #include "kernel/eventQueue.h"
 
 #include <memory>
+#include <optional>
+#include <vector>
 
 namespace Libs::Graphics {
 class CommandBuffer;
@@ -28,7 +30,7 @@ class VideoOutDriver final {
 public:
 	struct Impl;
 
-	VideoOutDriver(uint32_t width, uint32_t height, Graphics::Presenter& presenter);
+	VideoOutDriver(uint32_t width, uint32_t height, Graphics::Presenter* vulkan_presenter);
 	~VideoOutDriver();
 	KYTY_CLASS_NO_COPY(VideoOutDriver);
 
@@ -47,7 +49,50 @@ private:
 
 [[nodiscard]] VideoOutDriver& VideoOutInit(uint32_t width, uint32_t height,
                                            Graphics::Presenter& presenter);
+void                          VideoOutInitNeo(uint32_t width, uint32_t height);
 void                          VideoOutShutdown();
+// Check the submission target and its opaque VideoOut label without queueing a frame.
+[[nodiscard]] int VideoOutValidateNeoFrame(int handle, int index, int flip_mode, uint64_t label,
+                                           uint64_t color_guest_va, uint32_t width,
+                                           uint32_t height);
+struct NeoWorldFrameCandidate {
+	uint64_t submission_guest_va;
+	int64_t submission_start_ns;
+};
+
+struct NeoVideoOutHandoff {
+	uint64_t color_guest_va;
+	int buffer_index;
+	uint64_t vblank_count;
+	std::optional<NeoWorldFrameCandidate> world_candidate;
+};
+
+// Retain a completed, tightly packed SDR RGBA8 readback until the guest's vblank.
+[[nodiscard]] int VideoOutSubmitNeoFrame(int handle, int index, int flip_mode, int64_t flip_arg,
+                                         uint64_t color_guest_va, uint32_t width, uint32_t height,
+                                         std::vector<uint8_t> rgba, uint64_t trace_frame_id = 0,
+                                         std::optional<NeoWorldFrameCandidate> world_candidate = {});
+struct NeoInitialRgb10Frame {
+	uint64_t address;
+	uint64_t bytes;
+	uint32_t width;
+	uint32_t height;
+	uint64_t port_generation;
+
+	bool operator==(const NeoInitialRgb10Frame&) const = default;
+};
+// Return the registered startup surface's full tiled extent and current port identity.
+[[nodiscard]] std::optional<NeoInitialRgb10Frame> VideoOutDescribeNeoInitialRgb10Frame(
+    int handle, int index, int flip_mode, uint64_t label);
+// The caller has checked the complete original surface backing before deriving zero RGBA8 rows.
+[[nodiscard]] int VideoOutSubmitNeoInitialRgb10Frame(
+    int handle, int index, int flip_mode, int64_t flip_arg, uint64_t label,
+    const NeoInitialRgb10Frame& source, std::vector<uint8_t> rgba, uint64_t trace_frame_id);
+enum class NeoLabelStatus { Invalid, Pending, Complete };
+// Poll for queued flips to the buffer named by an exact label on the main port.
+[[nodiscard]] NeoLabelStatus VideoOutCheckNeoLabel(uint64_t address, int index);
+// Check registered tiled color, DCC and label ranges on the open Neo main port.
+[[nodiscard]] bool VideoOutNeoOverlapsRegisteredBuffer(uint64_t address, uint64_t size);
 // The labels the flip and wait packets name a port's buffers by, and the port's bus; nullptr for a
 // closed port.
 uint64_t* VideoOutGetBufferLabels(int handle, int* bus);

@@ -97,6 +97,18 @@ PresentMode GetPresentMode() {
 	return g_config->present_mode;
 }
 
+RendererBackend GetRendererBackend() {
+	return g_config->renderer_backend;
+}
+
+const std::string& GetNeoRenderNode() {
+	return g_config->neo_render_node;
+}
+
+bool NeoVerboseEnabled() {
+	return g_config->neo_verbose;
+}
+
 int32_t GetGpuIndex() {
 	return g_config->gpu_index;
 }

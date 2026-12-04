@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/neoTrace.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/systemInfo.h"
@@ -17,6 +18,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
@@ -24,11 +26,19 @@
 #include "loader/systemContent.h"
 
 #include <SDL3/SDL.h>
+#include <algorithm>
+#include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fmt/format.h>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -139,6 +149,91 @@ std::unique_ptr<WindowContext> g_window;
 Common::Mutex                  g_luminance_mutex;
 DisplayLuminance               g_luminance;
 
+struct NeoFrame {
+	int                  width;
+	int                  height;
+	std::vector<uint8_t> pixels;
+	uint64_t             trace_frame_id;
+	VideoOut::NeoVideoOutHandoff handoff;
+	bool presented = false;
+};
+
+std::mutex              g_neo_frame_mutex;
+std::optional<NeoFrame> g_neo_pending_frame;
+bool                    g_neo_accept_frames = false;
+
+void CloseNeoMailbox() {
+	std::scoped_lock lock(g_neo_frame_mutex);
+	g_neo_accept_frames = false;
+	g_neo_pending_frame.reset();
+}
+
+void CapturePresentedNeoSource(const NeoFrame& frame) {
+	static uint32_t captures = 0;
+	if (!frame.handoff.world_candidate || frame.trace_frame_id == 0u || captures >= 4u ||
+	    frame.pixels.size() > std::numeric_limits<uint32_t>::max()) {
+		return;
+	}
+	++captures;
+	const auto folder = Config::GetShaderLogFolder() / "neo-world-display";
+	Common::File::CreateDirectories(folder);
+	const auto path = folder / fmt::format("frame-{}-{}x{}.rgba", frame.trace_frame_id,
+	                                       frame.width, frame.height);
+	Common::File rgba(path);
+	if (rgba.IsInvalid()) {
+		return;
+	}
+	uint32_t written = 0;
+	rgba.Write(frame.pixels.data(), static_cast<uint32_t>(frame.pixels.size()), &written);
+	rgba.Close();
+	if (written != frame.pixels.size()) {
+		Common::File::DeleteFile(path);
+		return;
+	}
+	const auto& world = *frame.handoff.world_candidate;
+	Common::NeoTrace::Event(
+	    "kyty", frame.trace_frame_id, "world_display_readback",
+	    fmt::format(R"({{"stage":"sdl_present","submission_guest_va":{},"submission_start_ns":{},"color_guest_va":{},"buffer_index":{},"width":{},"height":{},"bytes":{}}})",
+	                world.submission_guest_va, world.submission_start_ns, frame.handoff.color_guest_va,
+	                frame.handoff.buffer_index, frame.width, frame.height, written));
+}
+
+bool PresentNeoFrame(SDL_Window* window, NeoFrame& frame) {
+	const auto present_start_ns = Common::SteadyNs();
+	if ((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0) {
+		Common::NeoTrace::Event("kyty", frame.trace_frame_id, "sdl_present_skipped",
+		                        "{\"reason\":\"minimized\"}");
+		return false;
+	}
+	auto* destination = SDL_GetWindowSurface(window);
+	const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> source(
+	    SDL_CreateSurfaceFrom(frame.width, frame.height, SDL_PIXELFORMAT_RGBA32, frame.pixels.data(),
+	                          frame.width * 4),
+	    SDL_DestroySurface);
+	if (destination == nullptr || !source ||
+	    !SDL_SetSurfaceBlendMode(source.get(), SDL_BLENDMODE_NONE) ||
+	    !SDL_BlitSurfaceScaled(source.get(), nullptr, destination, nullptr, SDL_SCALEMODE_LINEAR) ||
+	    !SDL_UpdateWindowSurface(window)) {
+		LOGF("Neo software presentation failed: %s\n", SDL_GetError());
+		Common::NeoTrace::Event("kyty", frame.trace_frame_id, "sdl_present_failed", "{}");
+		return false;
+	}
+	// Expose and resize events redraw the last frame without another presentation receipt.
+	if (std::exchange(frame.presented, true)) {
+		return true;
+	}
+	Common::NeoTrace::Event(
+	    "kyty", frame.trace_frame_id, "sdl_present",
+	    "{\"duration_ns\":" +
+	        std::to_string(Common::SteadyNs() - present_start_ns) +
+	        ",\"source_width\":" + std::to_string(frame.width) +
+	        ",\"source_height\":" + std::to_string(frame.height) +
+	        ",\"destination_width\":" + std::to_string(destination->w) +
+	        ",\"destination_height\":" + std::to_string(destination->h) + "}");
+	CapturePresentedNeoSource(frame);
+	return true;
+}
+
 } // namespace
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -222,7 +317,7 @@ static void GameEventKeyboard(const EventKeyboard& key) {
 	if (key.down) {
 		switch (key.key_code) {
 			case SDLK_F1:
-				if (!key.repeat) {
+				if (!key.repeat && (g_window == nullptr || !g_window->neo)) {
 					RenderDocRequestCapture();
 				}
 				break;
@@ -444,6 +539,9 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 			break;
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 			LOGF("Window %" PRIu32 " closed\n", window_event.windowID);
+			if (neo) {
+				loop.need_exit = true;
+			}
 			break;
 		case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
 		case SDL_EVENT_WINDOW_HDR_STATE_CHANGED: RefreshDisplayLuminance(window); break;
@@ -502,6 +600,9 @@ void WindowContext::ProcessEvent(double time_s) {
 				[[fallthrough]];
 #endif
 			case SDLK_F2:
+				if (neo) {
+					break;
+				}
 				if (pressed) {
 					if ((event->key.mod & SDL_KMOD_SHIFT) != 0) {
 						TogglePerformanceOverlayDetails();
@@ -513,7 +614,7 @@ void WindowContext::ProcessEvent(double time_s) {
 			default: break;
 		}
 	}
-	if (ProcessSystemOverlayInput(*event)) {
+	if (!neo && ProcessSystemOverlayInput(*event)) {
 		return;
 	}
 	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
@@ -759,8 +860,25 @@ void WindowContext::Run() {
 	constexpr uint64_t title_interval_ms = 1000;
 	auto               title_time        = SDL_GetTicks();
 	auto               title_frames      = loop.presented_frames.load(std::memory_order_relaxed);
+	std::optional<NeoFrame> last_neo_frame;
 
 	while (!loop.need_exit) {
+		if (neo) {
+			std::optional<NeoFrame> frame;
+			{
+				std::scoped_lock lock(g_neo_frame_mutex);
+				frame = std::exchange(g_neo_pending_frame, std::nullopt);
+			}
+			if (frame) {
+				last_neo_frame = std::move(frame);
+				if (PresentNeoFrame(window, *last_neo_frame) &&
+				    loop.presented_frames.fetch_add(1, std::memory_order_relaxed) == 0 &&
+				    Config::NeoVerboseEnabled()) {
+					std::fprintf(stderr, "Neo presented the first native frame (%dx%d)\n",
+					             last_neo_frame->width, last_neo_frame->height);
+				}
+			}
+		}
 		// Refresh the title on the main thread without making presentation wait for it.
 		const auto now     = SDL_GetTicks();
 		const auto elapsed = now - title_time;
@@ -773,11 +891,17 @@ void WindowContext::Run() {
 			title_time   = now;
 			title_frames = frames;
 		}
-		const auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		const auto title_wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		const auto wait_ms       = neo ? std::min(16, title_wait_ms) : title_wait_ms;
 		if (!HostInputWaitEvent(&loop.event, wait_ms)) {
 			continue;
 		}
 		ProcessEvent(timer.GetTimeS());
+		if (last_neo_frame && (loop.event.type == SDL_EVENT_WINDOW_EXPOSED ||
+		                       loop.event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+		                       loop.event.type == SDL_EVENT_WINDOW_RESTORED)) {
+			PresentNeoFrame(window, *last_neo_frame);
+		}
 	}
 }
 
@@ -791,17 +915,32 @@ static void WindowCreate(WindowContext& context) {
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	// RenderDoc can hide Wayland Vulkan surface support; prefer X11 for captures.
-	if (Config::RenderDocEnabled()) {
+	if (context.neo) {
+		// SDL's native Wayland driver has no software window framebuffer.
+		if (!SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "x11", SDL_HINT_OVERRIDE) ||
+		    !SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0", SDL_HINT_OVERRIDE)) {
+			EXIT("Could not select Neo's X11 software framebuffer: %s\n", SDL_GetError());
+		}
+	} else if (Config::RenderDocEnabled()) {
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
 	}
 #endif
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());
 	}
+	if (context.neo) {
+		const auto* driver = SDL_GetCurrentVideoDriver();
+		if (driver == nullptr || std::string_view(driver) != "x11") {
+			EXIT("Neo software presentation requires SDL's X11 driver\n");
+		}
+	}
 
 	LOGF("WindowCreate(): width = %d, height = %d\n", width, height);
 
 	uint32_t window_flags = WindowContext::InitialWindowFlags(Config::FullscreenEnabled());
+	if (context.neo) {
+		window_flags &= ~static_cast<uint32_t>(SDL_WINDOW_VULKAN);
+	}
 #if defined(__APPLE__)
 	// SDL loads Vulkan while creating a Vulkan window, so select the bundled
 	// MoltenVK loader before calling SDL_CreateWindow. Keep an explicit user
@@ -836,7 +975,9 @@ static void WindowCreate(WindowContext& context) {
 	RefreshDisplayLuminance(context.window);
 	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 	HostInputInit(context.window);
-	InitializeSystemOverlayInput(context.window);
+	if (!context.neo) {
+		InitializeSystemOverlayInput(context.window);
+	}
 	context.UpdateIcon();
 }
 
@@ -864,17 +1005,78 @@ Presenter& WindowInit(uint32_t width, uint32_t height) {
 	return presenter;
 }
 
+void WindowInitNeo(uint32_t width, uint32_t height) {
+	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	EXIT_IF(g_window != nullptr);
+	constexpr auto max_window_dimension = static_cast<uint32_t>(std::numeric_limits<int>::max());
+	if (width == 0 || height == 0 || width > max_window_dimension ||
+	    height > max_window_dimension) {
+		EXIT("Invalid Neo window dimensions %u×%u\n", width, height);
+	}
+	if constexpr (KYTY_PLATFORM != KYTY_PLATFORM_LINUX) {
+		EXIT("Neo software presentation requires Linux\n");
+	}
+
+	auto window                       = std::make_unique<WindowContext>();
+	window->neo                       = true;
+	window->graphic_ctx.screen_width  = width;
+	window->graphic_ctx.screen_height = height;
+	WindowCreate(*window);
+	if (SDL_GetWindowSurface(window->window) == nullptr) {
+		EXIT("Could not create Neo's software framebuffer: %s\n", SDL_GetError());
+	}
+	g_window = std::move(window);
+
+	std::scoped_lock lock(g_neo_frame_mutex);
+	g_neo_accept_frames = true;
+}
+
+bool WindowQueueNeoRgba8(uint32_t width, uint32_t height, std::vector<uint8_t>&& pixels,
+                         uint64_t trace_frame_id, const VideoOut::NeoVideoOutHandoff& handoff) {
+	constexpr auto max_dimension = static_cast<uint32_t>(std::numeric_limits<int>::max());
+	if (width == 0 || height == 0 || width > max_dimension / 4 || height > max_dimension) {
+		return false;
+	}
+	const auto row_bytes = static_cast<std::size_t>(width) * 4;
+	if (pixels.size() % row_bytes != 0 || pixels.size() / row_bytes != height) {
+		return false;
+	}
+	std::scoped_lock lock(g_neo_frame_mutex);
+	if (!g_neo_accept_frames) {
+		return false;
+	}
+	g_neo_pending_frame =
+	    NeoFrame {static_cast<int>(width), static_cast<int>(height), std::move(pixels),
+	              trace_frame_id, handoff};
+	// The consumer cannot present this frame before the handoff and queue events.
+	Common::NeoTrace::Event(
+	    "kyty", trace_frame_id, "videoout_vblank_handoff",
+	    "{\"buffer_index\":" + std::to_string(handoff.buffer_index) +
+	        ",\"vblank_count\":" + std::to_string(handoff.vblank_count) + "}");
+	Common::NeoTrace::Event(
+	    "kyty", trace_frame_id, "sdl_queue",
+	    "{\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) + "}");
+	return true;
+}
+
 void WindowRun() {
 	KYTY_PROFILER_THREAD("Thread_Window");
 	EXIT_IF(g_window == nullptr);
 
 	g_window->Run();
+	if (g_window->neo) {
+		CloseNeoMailbox();
+		return;
+	}
 	Common::LockGuard lock(g_window->render_context->GetMutex());
 	g_window->render_context->GetPipelineCache().Save();
 }
 
 void WindowShutdown() {
 	if (g_window != nullptr) {
+		if (g_window->neo) {
+			CloseNeoMailbox();
+		}
 		HostInputShutdown();
 		Controller::EmergencyShutdown();
 		g_window.reset();
@@ -975,7 +1177,8 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
 
 	static constexpr auto build_type = KYTY_BUILD == KYTY_BUILD_DEBUG ? "Debug" : "Release";
 
-	const auto* device_name = graphic_ctx.GetPhysicalDeviceProperties().deviceName.data();
+	const auto* device_name =
+	    neo ? "Neo" : graphic_ctx.GetPhysicalDeviceProperties().deviceName.data();
 	auto text = fmt::format(
 	    "[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}", KYTY_BUILD_LABEL, build_type,
 	    (has_title ? title : ""), (has_title ? ", " : ""), (has_title_id ? title_id : ""),

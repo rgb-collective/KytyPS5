@@ -7,13 +7,14 @@
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/gpu_defs.h"
-#include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/guestGpuSubmission.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/neoRenderer.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/videoOut.h"
@@ -36,13 +37,20 @@
 
 namespace Libs::Graphics {
 
-static RenderContext* g_renderer = nullptr;
+static RenderContext*      g_renderer         = nullptr;
+static GuestGpuSubmission* g_guest_submission = nullptr;
+
+static bool UsesNeoGuestRenderer() {
+	return Config::GetRendererBackend() == Config::RendererBackend::Neo;
+}
 
 namespace AgcDriver {
 
 static constexpr uint64_t DriverDmemBase = 0x0fe0000000ull;
 static constexpr uint32_t DriverDmemSize = 0x200000;
 static constexpr uint32_t AgcDmemOffset  = 0x40000;
+static constexpr int      NeoGraphicsEopEvent = 0;
+static constexpr int      NeoFirstAceEopEvent = 0x20;
 
 struct DriverDmem {
 	std::mutex mutex;
@@ -65,26 +73,43 @@ static void AgcTrace(const char* format, const Args&... args) {
 }
 
 void Initialize() {
-	// Some games lock up if this is not called first
-	if (Config::RenderDocEnabled()) {
-		RenderDocInit();
-	}
-
 	auto width  = Config::GetScreenWidth();
 	auto height = Config::GetScreenHeight();
 
-	auto& presenter = WindowInit(width, height);
-	auto& video_out = VideoOut::VideoOutInit(width, height, presenter);
-	g_renderer      = &presenter.Renderer();
-	g_renderer->InitializeGpu(&video_out);
+	if (UsesNeoGuestRenderer()) {
+#if KYTY_ENABLE_NEO_RENDERER
+		InitializeNeoGuestRenderer();
+		WindowInitNeo(width, height);
+		VideoOut::VideoOutInitNeo(width, height);
+#else
+		StopNeoGuest("the native renderer was not built");
+#endif
+	} else {
+		// Some games lock up if this is not called first.
+		if (Config::RenderDocEnabled()) {
+			RenderDocInit();
+		}
+		auto& presenter = WindowInit(width, height);
+		auto& video_out = VideoOut::VideoOutInit(width, height, presenter);
+		g_renderer      = &presenter.Renderer();
+		g_renderer->InitializeGpu(&video_out);
+		g_guest_submission = &g_renderer->GetGuestSubmission();
+	}
 	// Native driver module startup reserves its DMEM before the guest can allocate it.
 	EXIT_IF(AgcDriver::Initialize() != OK);
 	ShaderInit();
 }
 
 void Shutdown() {
-	EXIT_IF(g_renderer == nullptr);
-	g_renderer->ShutdownGpu();
+	if (UsesNeoGuestRenderer()) {
+#if KYTY_ENABLE_NEO_RENDERER
+		ShutdownNeoGuestRenderer();
+#endif
+	} else {
+		EXIT_IF(g_renderer == nullptr);
+		g_renderer->ShutdownGpu();
+		g_guest_submission = nullptr;
+	}
 	AgcDriver::ReleaseDmem();
 	VideoOut::VideoOutShutdown();
 	WindowShutdown();
@@ -96,11 +121,12 @@ void GraphicsDbgDumpDcb(const char* type, uint32_t num_dw, const uint32_t* cmd_b
 
 	static std::atomic_int id = 0;
 
-	if (Config::CommandBufferDumpEnabled() && num_dw > 0 && cmd_buffer != nullptr) {
+	if (g_guest_submission != nullptr && Config::CommandBufferDumpEnabled() && num_dw > 0 &&
+	    cmd_buffer != nullptr) {
 		Common::File f;
 		auto         file_name = Config::GetCommandBufferDumpFolder() /
-		                         fmt::format("{:04d}_{:04d}_buffer_{}.log",
-		                                     g_renderer->GetGpu().GetFrameNum(), id++, type);
+		                 fmt::format("{:04d}_{:04d}_buffer_{}.log",
+		                             g_guest_submission->GetFrameNum(), id++, type);
 		Common::File::CreateDirectories(file_name.parent_path());
 		f.Create(file_name);
 		if (f.IsInvalid()) {
@@ -1513,7 +1539,15 @@ int KYTY_SYSV_ABI AgcJumpPatchSetTarget(uint32_t* cmd, const volatile uint32_t* 
 int KYTY_SYSV_ABI AgcSuspendPoint() {
 	PRINT_NAME();
 
-	g_renderer->GetGpu().SuspendPoint();
+	if (UsesNeoGuestRenderer()) {
+#if KYTY_ENABLE_NEO_RENDERER
+		SuspendNeoGuestGraphics();
+		return OK;
+#else
+		StopNeoGuest("the native renderer was not built");
+#endif
+	}
+	g_guest_submission->SuspendPoint();
 
 	return OK;
 }
@@ -4200,8 +4234,14 @@ struct TessellationDriverState {
 static TessellationDriverState g_tessellation_driver_state {};
 
 static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
+#if KYTY_ENABLE_NEO_RENDERER
+	if (UsesNeoGuestRenderer()) {
+		SubmitNeoGuestCommands(NeoGuestEngine::Graphics, 0, dcb, size_in_dwords);
+		return;
+	}
+#endif
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
-	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords});
+	g_guest_submission->Submit(std::span {dcb, size_in_dwords});
 }
 
 int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
@@ -4247,7 +4287,7 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiDcbs(uint32_t* const* dcb_gpu_addrs,
 		         "\t size[%" PRIu32 "] = 0x%08" PRIx32 "\n",
 		         i, reinterpret_cast<uint64_t>(dcb), i, size_in_dwords);
 
-		if (dcb != nullptr) {
+		if (dcb != nullptr || UsesNeoGuestRenderer()) {
 			submit_dcb(dcb, size_in_dwords);
 		}
 	}
@@ -4256,12 +4296,18 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiDcbs(uint32_t* const* dcb_gpu_addrs,
 }
 
 static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
+#if KYTY_ENABLE_NEO_RENDERER
+	if (UsesNeoGuestRenderer()) {
+		SubmitNeoGuestCommands(NeoGuestEngine::Compute, queue, acb, size_in_dwords);
+		return;
+	}
+#endif
 	if (acb == nullptr || size_in_dwords == 0) {
 		return;
 	}
 
 	GraphicsDbgDumpDcb("a", size_in_dwords, acb);
-	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords});
+	g_guest_submission->SubmitCompute(queue, std::span {acb, size_in_dwords});
 }
 
 static uint32_t get_driver_queue(const void* queue_context) {
@@ -4271,6 +4317,14 @@ static uint32_t get_driver_queue(const void* queue_context) {
 }
 
 static void submit_command_buffer(uint32_t queue, uint32_t* commands, uint32_t size_in_dwords) {
+#if KYTY_ENABLE_NEO_RENDERER
+	if (UsesNeoGuestRenderer()) {
+		const auto engine =
+		    queue >= 0x20 && queue < 0x58 ? NeoGuestEngine::Compute : NeoGuestEngine::Graphics;
+		SubmitNeoGuestCommands(engine, queue, commands, size_in_dwords);
+		return;
+	}
+#endif
 	if (commands == nullptr || size_in_dwords == 0) {
 		return;
 	}
@@ -4375,6 +4429,15 @@ int KYTY_SYSV_ABI AgcDriverAddEqEvent(LibKernel::EventQueue::KernelEqueue eq, in
 	if (eq == LibKernel::EventQueue::KERNEL_EQUEUE_INVALID) {
 		return LibKernel::KERNEL_ERROR_EBADF;
 	}
+	if (UsesNeoGuestRenderer()) {
+		if (id == NeoGraphicsEopEvent || id == NeoFirstAceEopEvent) {
+			return Sync::AddEqEvent(eq, id, udata);
+		}
+		if (Config::NeoVerboseEnabled()) {
+			std::fprintf(stderr, "Neo guest AGC interrupt registration rejected (id=%d)\n", id);
+		}
+		return Agc::AGC_DRIVER_ERROR_FAILED;
+	}
 
 	return Sync::AddEqEvent(*g_renderer, eq, id, udata);
 }
@@ -4385,8 +4448,24 @@ int KYTY_SYSV_ABI AgcDriverDeleteEqEvent(LibKernel::EventQueue::KernelEqueue eq,
 	if (eq == LibKernel::EventQueue::KERNEL_EQUEUE_INVALID) {
 		return LibKernel::KERNEL_ERROR_EBADF;
 	}
+	if (UsesNeoGuestRenderer()) {
+		if (id == NeoGraphicsEopEvent || id == NeoFirstAceEopEvent) {
+			return LibKernel::EventQueue::KernelDeleteEvent(
+			    eq, static_cast<uintptr_t>(id), LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS);
+		}
+		return Agc::AGC_DRIVER_ERROR_FAILED;
+	}
 
 	return Sync::DeleteEqEvent(*g_renderer, eq, id);
+}
+
+bool TriggerNeoGraphicsEop(uint32_t event, uint32_t context) {
+	if (event != NeoGraphicsEopEvent || context != 0u) {
+		return false;
+	}
+	const auto result = LibKernel::EventQueue::KernelTriggerEventForAll(
+	    event, LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS, nullptr);
+	return result == OK || result == LibKernel::KERNEL_ERROR_ENOENT;
 }
 
 int KYTY_SYSV_ABI AgcDriverGetEqEventType(const LibKernel::EventQueue::KernelEvent* ev) {

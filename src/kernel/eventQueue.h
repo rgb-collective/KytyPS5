@@ -63,6 +63,7 @@ struct KernelEqueueEvent {
 int KYTY_SYSV_ABI KernelAddEvent(KernelEqueue eq, const KernelEqueueEvent& event);
 int KYTY_SYSV_ABI KernelTriggerEvent(KernelEqueue eq, uintptr_t ident, int16_t filter,
                                      void* trigger_data);
+int KernelTriggerEventForAll(uintptr_t ident, int16_t filter, void* trigger_data);
 int KYTY_SYSV_ABI KernelDeleteEvent(KernelEqueue eq, uintptr_t ident, int16_t filter);
 
 int KYTY_SYSV_ABI KernelCreateEqueue(KernelEqueue* eq, const char* name);

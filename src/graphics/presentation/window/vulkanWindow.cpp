@@ -1042,6 +1042,11 @@ void WindowContext::RecreateSurface() {
 }
 
 WindowContext::~WindowContext() {
+	if (neo) {
+		SDL_DestroyWindow(window);
+		SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
+		return;
+	}
 	Vr::OpenXrShutdown();
 	ShutdownSystemOverlayInput();
 	presenter.reset();

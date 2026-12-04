@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/guestGpuSubmission.h"
 
 #include <array>
 #include <atomic>
@@ -21,10 +22,10 @@ namespace Libs::Graphics {
 
 class RenderContext;
 
-class GuestGpu final {
+class GuestGpu final: public GuestGpuSubmission {
 public:
 	explicit GuestGpu(RenderContext& renderer);
-	~GuestGpu();
+	~GuestGpu() override;
 	KYTY_CLASS_NO_COPY(GuestGpu);
 
 	void               Shutdown();
@@ -32,15 +33,13 @@ public:
 	void               SendCommand(Common::UniqueFunction<void>&& command);
 	void               SendCommandSync(Common::UniqueFunction<void>&& command);
 
-	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
-	void Submit(std::span<const uint32_t> commands);
-	void SubmitCompute(uint32_t queue, std::span<const uint32_t> commands);
+	void Submit(std::span<const uint32_t> commands) override;
+	void SubmitCompute(uint32_t queue, std::span<const uint32_t> commands) override;
 	void SubmitFlipPreparation(uint64_t request_id);
-	// Insert an ordered graphics drain; only a previous suspend point can block the caller.
-	void SuspendPoint();
+	void SuspendPoint() override;
 	// Wait for guest command processing, including all compute queues (not native GPU completion).
 	void              WaitForIdle();
-	[[nodiscard]] int GetFrameNum() const;
+	[[nodiscard]] int GetFrameNum() const override;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 

@@ -39,6 +39,8 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+static_assert(sizeof(Pm4::DispatchIndirectCommand) == sizeof(vk::DispatchIndirectCommand));
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                  GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
 	for (uint32_t i = 0; i < sources.size(); ++i) {

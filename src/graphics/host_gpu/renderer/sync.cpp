@@ -98,8 +98,7 @@ static void InterruptEventTriggerFunc(LibKernel::EventQueue::KernelEqueueEvent* 
 	}
 }
 
-int AddEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue eq, int id,
-               void* udata) {
+int AddEqEvent(LibKernel::EventQueue::KernelEqueue eq, int id, void* udata) {
 	LibKernel::EventQueue::KernelEqueueEvent event;
 	event.triggered           = false;
 	event.event.ident         = static_cast<uintptr_t>(id);
@@ -110,8 +109,12 @@ int AddEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue eq, 
 	event.filter.reset_func   = InterruptEventResetFunc;
 	event.filter.trigger_func = InterruptEventTriggerFunc;
 
-	int result = LibKernel::EventQueue::KernelAddEvent(eq, event);
+	return LibKernel::EventQueue::KernelAddEvent(eq, event);
+}
 
+int AddEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue eq, int id,
+               void* udata) {
+	const auto result = AddEqEvent(eq, id, udata);
 	if (result == 0) {
 		renderer.AddInterruptEq(eq, id);
 	}

@@ -472,7 +472,7 @@ int KYTY_SYSV_ABI KernelTriggerUserEvent(KernelEqueue eq, int id, void* udata) {
 	return KernelTriggerEvent(eq, static_cast<uintptr_t>(id), KERNEL_EVFILT_USER, udata);
 }
 
-int KYTY_SYSV_ABI KernelTriggerUserEventForAll(int id, void* udata) {
+int KernelTriggerEventForAll(uintptr_t ident, int16_t filter, void* trigger_data) {
 	int                          triggered = 0;
 	std::vector<KernelEqueueRef> queues;
 
@@ -484,12 +484,16 @@ int KYTY_SYSV_ABI KernelTriggerUserEventForAll(int id, void* udata) {
 		}
 	}
 	for (const auto& eq: queues) {
-		if (eq->TriggerEvent(static_cast<uintptr_t>(id), KERNEL_EVFILT_USER, udata) == OK) {
+		if (eq->TriggerEvent(ident, filter, trigger_data) == OK) {
 			triggered++;
 		}
 	}
 
 	return (triggered > 0 ? OK : KERNEL_ERROR_ENOENT);
+}
+
+int KYTY_SYSV_ABI KernelTriggerUserEventForAll(int id, void* udata) {
+	return KernelTriggerEventForAll(static_cast<uintptr_t>(id), KERNEL_EVFILT_USER, udata);
 }
 
 int KYTY_SYSV_ABI KernelDeleteUserEvent(KernelEqueue eq, int id) {

@@ -239,6 +239,31 @@ time.
 
 The CMake source root is the repository root.
 
+### Native Neo renderer diagnostic on Linux
+
+The experimental Neo build requires Linux x86-64, Rust with Cargo, the
+libdrm development libraries, and a Raphael (gfx1036) AMD iGPU. Place the
+`neo` and `amd-direct` source checkouts next to each other and use the Neo
+checkout that contains the `neo-renderer` crate.
+
+```bash
+cmake -S . -B _Build/neo -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DKYTY_BUILD_LAUNCHER=OFF -DKYTY_ENABLE_NEO_RENDERER=ON \
+  -DKYTY_NEO_SOURCE_DIR=/path/to/neo
+cmake --build _Build/neo --target kyty_emulator --parallel
+_Build/neo/kyty_emulator --renderer neo --neo-diagnostic
+```
+
+The headless diagnostic decodes a guest PM4 command list, lowers its PS5 compute
+shader to GFX1036, and checks the results at a guest GPU address. It also checks
+an indexed hardware draw and a 64×64 image produced by a Neo compute kernel.
+`--neo-render-node <path>` overrides automatic AMD render-node discovery.
+`--renderer neo --game <path>` starts the experimental guest boot path and reports
+the first graphics submission outside the live backend's supported operations.
+`--neo-verbose` adds per-draw, dispatch, and packet details to stderr. Use
+`--graphics-debug-dump` to save diagnostic captures to the shader log folder.
+
 ### Building on NixOS
 
 A development shell provides Clang, CMake, Ninja, Qt 6, the Vulkan headers, and the SDL3 backend

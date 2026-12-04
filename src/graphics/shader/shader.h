@@ -8,6 +8,7 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -348,8 +349,17 @@ struct ShaderMappedData {
 	uint32_t        scratch_size_dwords = 0;
 };
 
+struct GuestShaderProgram {
+	std::vector<uint32_t>  words;
+	uint64_t               hash;
+	Prospero::ShaderBinaryType type;
+	uint32_t               scratch_size_dwords;
+};
+
 void ShaderInit();
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
+[[nodiscard]] std::optional<GuestShaderProgram> ShaderCopyGuestProgram(uint64_t addr,
+                                                                       size_t max_dwords);
 uint32_t ShaderPixelExportTarget(uint32_t shader_mask, uint32_t export_index);
 
 void     ShaderDbgDumpInputInfo(const ShaderVertexInputInfo& info);

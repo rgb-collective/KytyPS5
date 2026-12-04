@@ -92,6 +92,37 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	(*g_shader_map)[addr] = {mapped, hash};
 }
 
+std::optional<GuestShaderProgram> ShaderCopyGuestProgram(uint64_t addr, size_t max_dwords) {
+	ShaderMapEntry entry;
+	{
+		std::scoped_lock lock(g_shader_map_mutex);
+		if (g_shader_map == nullptr) {
+			return std::nullopt;
+		}
+		const auto shader = g_shader_map->find(addr);
+		if (shader == g_shader_map->end()) {
+			return std::nullopt;
+		}
+		entry = shader->second;
+	}
+	const auto size = entry.data.code_size_bytes;
+	if (size == 0 || size % sizeof(uint32_t) != 0 || size / sizeof(uint32_t) > max_dwords) {
+		return std::nullopt;
+	}
+
+	GuestShaderProgram program {
+	    .words               = std::vector<uint32_t>(size / sizeof(uint32_t)),
+	    .hash                = entry.hash,
+	    .type                = entry.data.type,
+	    .scratch_size_dwords = entry.data.scratch_size_dwords,
+	};
+	if (!LibKernel::Memory::TryCopyGuestMemory(addr, program.words.data(), size) ||
+	    XXH3_64bits(program.words.data(), size) != program.hash) {
+		return std::nullopt;
+	}
+	return program;
+}
+
 static ShaderMapEntry ShaderGetMappedData(uint64_t addr, const char* label) {
 	EXIT_IF(g_shader_map == nullptr);
 

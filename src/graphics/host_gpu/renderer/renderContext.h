@@ -30,6 +30,7 @@ class VideoOutDriver;
 namespace Libs::Graphics {
 
 class GuestGpu;
+class GuestGpuSubmission;
 
 class RenderContext {
 public:
@@ -42,6 +43,7 @@ public:
 	void                                    InitializeGpu(VideoOut::VideoOutDriver* video_out);
 	void                                    ShutdownGpu();
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
+	[[nodiscard]] GuestGpuSubmission&       GetGuestSubmission() const;
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
 
 	Common::Mutex&      GetMutex() { return m_mutex; }
