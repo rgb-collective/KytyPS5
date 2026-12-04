@@ -3282,7 +3282,7 @@ public:
     defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 	bool HasReleasedEmptyVisibilityDraw(const NeoQueue::IndirectDraw& draw) const {
-		return FindFoldedEmptyVisibilityRow(draw) || FindInheritedEmptyA209VisibilityRow(draw);
+		return FindFoldedEmptyVisibilityRow(draw) || FindInheritedEmptyVisibilityRow(draw);
 	}
 #endif
 
@@ -7506,8 +7506,8 @@ private:
 			m_indirect_points.push_back(std::move(prepared));
 			return nullptr;
 		}
-		if (const auto* tag = FindInheritedEmptyA209VisibilityRow(indirect)) {
-			return PrepareInheritedEmptyA209(indirect, *tag);
+		if (const auto* tag = FindInheritedEmptyVisibilityRow(indirect)) {
+			return PrepareInheritedEmptyVisibilityDraw(indirect, *tag);
 		}
 #endif
 		if (world && (NeoWorldMrt::IsStandaloneDither(draw) || NeoWorldMrt::IsStandaloneDitherZeroOnly(draw) ||
@@ -7925,10 +7925,11 @@ private:
 		return &*tag;
 	}
 
-	const PublishedVisibilityTag* FindInheritedEmptyA209VisibilityRow(const NeoQueue::IndirectDraw& indirect) const {
+	const PublishedVisibilityTag* FindInheritedEmptyVisibilityRow(const NeoQueue::IndirectDraw& indirect) const {
 		const auto& draw = indirect.draw;
 		if (draw.indices || draw.gs_back_program_guest_va != 0u || draw.primitive_type != 1u ||
-		    draw.initiator != 2u || draw.shader_stages != 0x82030u || !NeoWorldMrt::IsAceIndexedGsA209(draw)) {
+		    draw.initiator != 2u || draw.shader_stages != 0x82030u ||
+		    !(NeoWorldMrt::IsAceIndexedGsA209(draw) || NeoWorldMrt::HasEmptyGs74dfRaster(draw))) {
 			return nullptr;
 		}
 		const auto* tag = FindUnwrittenVisibilityRow(indirect);
@@ -7942,31 +7943,36 @@ private:
 		return tag;
 	}
 
-	const char* PrepareInheritedEmptyA209(const NeoQueue::IndirectDraw& indirect, const PublishedVisibilityTag& tag) {
+	const char* PrepareInheritedEmptyVisibilityDraw(const NeoQueue::IndirectDraw& indirect, const PublishedVisibilityTag& tag) {
 		const auto& draw = indirect.draw;
-		const auto attachments = NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::GsA209);
+		const bool gs74df = NeoWorldMrt::HasEmptyGs74dfRaster(draw);
+		const auto raster = gs74df ? NeoWorldMrt::CheckedRaster::EmptyGs74df : NeoWorldMrt::CheckedRaster::GsA209;
+		const auto attachments = NeoWorldMrt::Decode(draw, false, false, false, raster);
 		if (!attachments) {
-			return "native empty GS A209 draw needs its checked raster state";
+			return "native empty visibility draw needs its checked raster state";
 		}
-		constexpr size_t GsWords = 6464u, PsWords = 1328u;
-		constexpr size_t GsBytes = GsWords * sizeof(uint32_t), PsBytes = PsWords * sizeof(uint32_t);
-		if (AliasesEarlierWrite(draw.gs.program_guest_va, GsBytes) ||
-		    AliasesEarlierWrite(draw.ps.program_guest_va, PsBytes) ||
+		const size_t gs_words = gs74df ? 956u : 6464u;
+		const size_t ps_words = gs74df ? 852u : 1328u;
+		const size_t gs_bytes = gs_words * sizeof(uint32_t), ps_bytes = ps_words * sizeof(uint32_t);
+		if (AliasesEarlierWrite(draw.gs.program_guest_va, gs_bytes) ||
+		    AliasesEarlierWrite(draw.ps.program_guest_va, ps_bytes) ||
 		    std::ranges::any_of(attachments->Ranges(), [&](const auto& range) {
-			    return TargetsOverlap(draw.gs.program_guest_va, GsBytes, range.address, range.bytes) ||
-			           TargetsOverlap(draw.ps.program_guest_va, PsBytes, range.address, range.bytes) ||
+			    return TargetsOverlap(draw.gs.program_guest_va, gs_bytes, range.address, range.bytes) ||
+			           TargetsOverlap(draw.ps.program_guest_va, ps_bytes, range.address, range.bytes) ||
 			           TargetsOverlap(indirect.args_guest_va, sizeof(Pm4::DrawIndirectCommand), range.address, range.bytes) ||
 			           TargetsOverlap(tag.address, sizeof(tag.value), range.address, range.bytes);
 		    })) {
-			return "native empty GS A209 draw lost its checked backing";
+			return "native empty visibility draw lost its checked backing";
 		}
-		const auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, GsWords);
-		const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, PsWords);
-		if (!gs || !ps || gs->hash != 0xa20914d0686c38dcull || ps->hash != 0x99f7026a7df7abd0ull ||
-		    gs->words.size() != GsWords || ps->words.size() != PsWords ||
+		const auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, gs_words);
+		const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, ps_words);
+		const uint64_t gs_hash = gs74df ? 0x74df214777000cbbull : 0xa20914d0686c38dcull;
+		const uint64_t ps_hash = gs74df ? 0xd4505565fea463d6ull : 0x99f7026a7df7abd0ull;
+		if (!gs || !ps || gs->hash != gs_hash || ps->hash != ps_hash ||
+		    gs->words.size() != gs_words || ps->words.size() != ps_words ||
 		    gs->type != Prospero::ShaderBinaryType::kGs || ps->type != Prospero::ShaderBinaryType::kPs ||
 		    gs->scratch_size_dwords != 0u || ps->scratch_size_dwords != 0u) {
-			return "native empty GS A209 draw needs its checked zero-scratch shader pair";
+			return "native empty visibility draw needs its checked zero-scratch shader pair";
 		}
 		PreparedIndirectPoint prepared {&indirect, 0u};
 		prepared.zero_vertices_only = true;

@@ -5,12 +5,9 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
-<<<<<<< Updated upstream
-=======
 #include <functional>
 #include <span>
 
->>>>>>> Stashed changes
 namespace Libs::Graphics {
 class RenderContext;
 enum class PageFaultAccess;
