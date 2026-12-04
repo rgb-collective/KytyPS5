@@ -10,3 +10,5 @@ CMakeUserPresets.json
 _SaveData/
 _TempData/
 _DownloadData/
+node_modules/
+*.orig
