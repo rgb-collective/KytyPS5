@@ -302,12 +302,12 @@ inline constexpr std::array Gs7f03PixelInputs {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8
 	return (selector & 0xf8000000u) == 0x18000000u && HasGsA209Raster(draw);
 }
 
-[[nodiscard]] inline bool HasEmptyGs74dfRaster(const NeoGraphics::FirstDraw& draw) {
+[[nodiscard]] inline bool HasGs74dfRaster(const NeoGraphics::FirstDraw& draw, uint32_t selector_mode) {
 	using namespace Pm4;
 	const auto selector = draw.shader.Value(SPI_SHADER_USER_DATA_GS_0 + 10u).value_or(0u);
 	if (draw.location.header != 0xc0032400u || draw.gs.rsrc1 != 0x022c028du ||
 	    draw.gs.rsrc2 != 0x00090018u || draw.ps.rsrc1 != 0x022c0208u || draw.ps.rsrc2 != 0x18u ||
-	    (selector & 0xf8000000u) != 0x18000000u) {
+	    (selector & 0xf8000000u) != selector_mode) {
 		return false;
 	}
 	for (uint32_t index = 0; index < 12u; ++index) {
@@ -324,11 +324,19 @@ inline constexpr std::array Gs7f03PixelInputs {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8
 	return (selector & 0xf8000000u) == 0x10000000u && HasWindWorldShaderState(draw, 0x022c0293u);
 }
 
+[[nodiscard]] inline bool HasEmptyGs74dfRaster(const NeoGraphics::FirstDraw& draw) {
+	return HasGs74dfRaster(draw, 0x18000000u);
+}
+
+[[nodiscard]] inline bool IsAceIndexedGs74df(const NeoGraphics::FirstDraw& draw) {
+	return HasGs74dfRaster(draw, 0x58000000u);
+}
+
 namespace Detail {
 
 [[nodiscard]] inline bool HasMeasuredRaster(const NeoGraphics::FirstDraw& draw, bool six_targets, bool dither,
                                            bool thirteen_inputs, bool ace_93f3, bool layered_5a3d,
-                                           bool atlas_eight_inputs, bool bb19, bool wind_world, bool empty_74df) {
+                                           bool atlas_eight_inputs, bool bb19, bool wind_world, bool gs74df) {
 	using namespace Pm4;
 	const bool direct = draw.location.header == 0xc0012d00u;
 	const bool ffd6 = six_targets && IsIndirectFfd6(draw);
@@ -337,7 +345,7 @@ namespace Detail {
 	const bool front_face = !six_targets && IsIndirectFrontFace(draw);
 	const bool decal_wave32 = six_targets && IsIndirectDecalWave32(draw);
 	const bool decal_wave64 = six_targets && IsIndirectDecal(draw);
-	const bool indirect_dither = !six_targets && (IsIndirectDither(draw) || ace_93f3 || empty_74df);
+	const bool indirect_dither = !six_targets && (IsIndirectDither(draw) || ace_93f3 || gs74df);
 	const bool standalone_dither = !six_targets &&
 	    (IsStandaloneDither(draw) || IsStandaloneDitherZeroOnly(draw) || IsStandaloneGs9302(draw) ||
 	     thirteen_inputs || atlas_eight_inputs || wind_world);
@@ -385,7 +393,7 @@ namespace Detail {
 	    std::pair {DB_Z_INFO, 0x22900983u}, std::pair {DB_STENCIL_INFO, 0x20000181u},
 	    std::pair {DB_DEPTH_CLEAR, 0u}, std::pair {DB_STENCIL_CLEAR, 7u},
 	    std::pair {DB_STENCIL_CONTROL, 0x00030030u},
-	    std::pair {DB_DEPTH_CONTROL, empty_74df ? 0x00200267u : 0x00700767u},
+	    std::pair {DB_DEPTH_CONTROL, gs74df ? 0x00200267u : 0x00700767u},
 	    std::pair {DB_SHADING_RATE_ENCODING, 0x40000u},
 	    std::pair {PA_SC_SCREEN_SCISSOR_TL, 0u}, std::pair {PA_SC_SCREEN_SCISSOR_BR, 0x05a00a00u},
 	    std::pair {PA_SU_HARDWARE_SCREEN_OFFSET, 0x002c0050u},
@@ -500,7 +508,7 @@ namespace Detail {
 
 } // namespace Detail
 
-enum class CheckedRaster { Default, Gs7f03, Gs8661, Gs93f3, Layered5A3d, GsA57e, Gs6dce, Bb19, Gs175d, GsA209, Gs53ef, EmptyGs74df };
+enum class CheckedRaster { Default, Gs7f03, Gs8661, Gs93f3, Layered5A3d, GsA57e, Gs6dce, Bb19, Gs175d, GsA209, Gs53ef, EmptyGs74df, Gs74df };
 
 // This decodes attachment identity and layout. The caller verifies shader bytes, any
 // indirect arguments, guest mappings, exclusive ownership, and the exact preceding writes.
@@ -524,6 +532,8 @@ enum class CheckedRaster { Default, Gs7f03, Gs8661, Gs93f3, Layered5A3d, GsA57e,
 	const bool gs_a209 = raster == CheckedRaster::GsA209 && !six_targets && HasGsA209Raster(draw);
 	const bool gs53ef = raster == CheckedRaster::Gs53ef && !six_targets && HasGs53efRaster(draw);
 	const bool empty_74df = raster == CheckedRaster::EmptyGs74df && !six_targets && HasEmptyGs74dfRaster(draw);
+	const bool folded_74df = raster == CheckedRaster::Gs74df && !six_targets && IsAceIndexedGs74df(draw);
+	const bool gs74df = empty_74df || folded_74df;
 	const bool wind_world = gs175d || gs_a209 || gs53ef;
 	const bool atlas_raster = raster == CheckedRaster::GsA57e || raster == CheckedRaster::Gs6dce;
 	const bool atlas_eight_inputs = !six_targets && !c94d &&
@@ -536,9 +546,10 @@ enum class CheckedRaster { Default, Gs7f03, Gs8661, Gs93f3, Layered5A3d, GsA57e,
 	    (raster == CheckedRaster::GsA209 && !gs_a209) ||
 	    (raster == CheckedRaster::Gs53ef && !gs53ef) ||
 	    (raster == CheckedRaster::EmptyGs74df && !empty_74df) ||
+	    (raster == CheckedRaster::Gs74df && !folded_74df) ||
 	    (atlas_raster && !atlas_eight_inputs) ||
 	    !Detail::HasMeasuredRaster(draw, six_targets, dither, thirteen_inputs, gs93f3, layered_5a3d,
-	                               atlas_eight_inputs, bb19, wind_world, empty_74df)) {
+	                               atlas_eight_inputs, bb19, wind_world, gs74df)) {
 		return std::nullopt;
 	}
 	TileSizeAlign color {}, dcc {}, depth {}, stencil {}, htile {};
@@ -562,7 +573,7 @@ enum class CheckedRaster { Default, Gs7f03, Gs8661, Gs93f3, Layered5A3d, GsA57e,
 	const bool standalone_dither = !six_targets && (IsStandaloneDither(draw) || IsStandaloneDitherZeroOnly(draw));
 	const bool standalone_9302 = !six_targets && IsStandaloneGs9302(draw);
 	const auto front_stencil = cx.Value(DB_STENCILREFMASK);
-	if (empty_74df ? front_stencil != 0x017f8000u
+	if (gs74df ? front_stencil != 0x017f8000u
 	               : fixed_stencil ? front_stencil != (0x01ffff00u | *fixed_stencil)
 	                               : (front_stencil != 0x01ffff00u && front_stencil != 0x01ffff40u)) {
 		return std::nullopt;
@@ -580,7 +591,7 @@ enum class CheckedRaster { Default, Gs7f03, Gs8661, Gs93f3, Layered5A3d, GsA57e,
 	if (!sample_mask_y0 || !sample_mask_y1 ||
 	    (draw.location.header == 0xc0012d00u && stencil_reference != (dither ? 0u : 0x40u)) ||
 	    (standalone_9302 && stencil_reference != 0x40u) ||
-	    ((draw.location.header == 0xc0012d00u || fixed_stencil || empty_74df ||
+	    ((draw.location.header == 0xc0012d00u || fixed_stencil || gs74df ||
 	      standalone_dither || standalone_9302 || atlas_eight_inputs) &&
 	     !full_sample_mask && !(gs53ef && checked_53ef_mask))) {
 		return std::nullopt;

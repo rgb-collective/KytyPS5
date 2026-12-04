@@ -103,6 +103,12 @@ std::optional<NeoWorldMrt::Attachments> DecodeWorldAttachments(const NeoGraphics
 		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::Gs93f3);
 	}
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && \
+    defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+	if (NeoWorldMrt::IsAceIndexedGs74df(draw)) {
+		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::Gs74df);
+	}
+#endif
 #if !defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_STANDALONE)
 	if (NeoWorldMrt::IsStandaloneDither(draw) || NeoWorldMrt::IsStandaloneDitherZeroOnly(draw)) {
 		return std::nullopt;
@@ -7528,6 +7534,10 @@ private:
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_A209)
 		              || NeoWorldMrt::IsAceIndexedGsA209(draw)
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && \
+    defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+		              || NeoWorldMrt::IsAceIndexedGs74df(draw)
+#endif
 		              )) {
 			return PrepareWorldStandalone(indirect, *world);
 		}
@@ -7755,6 +7765,12 @@ private:
 #else
 		constexpr bool ace_a209 = false;
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && \
+    defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+		const bool ace_74df = NeoWorldMrt::IsAceIndexedGs74df(draw);
+#else
+		constexpr bool ace_74df = false;
+#endif
 		const auto selector = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + 10u);
 		const bool f7ca_indexed = NeoWorldMrt::IsStandaloneDitherZeroOnly(draw);
 		// The native GS7F03 resource plan checks its narrower point and item limits.
@@ -7774,7 +7790,7 @@ private:
 			    return TargetsOverlap(indirect.args_guest_va, sizeof(args), range.address, range.bytes);
 		    }) || !ReadOrderedCullMemory(indirect.args_guest_va, args.data(), sizeof(args)) ||
 		    args[1] != 1u || args[2] != 0u || args[3] != 0u ||
-		    args[0] > point_limit || ((gs7f03 || gs8661 || ace_a209) && args[0] == 0u)) {
+		    args[0] > point_limit || ((gs7f03 || gs8661 || ace_a209 || ace_74df) && args[0] == 0u)) {
 			return "native standalone world MRT needs a stable mapped point argument record";
 		}
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
@@ -7813,9 +7829,9 @@ private:
 		NeoGuestBufferRange list {};
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 		std::optional<PublishedVisibilityCompactList> indexed;
-		const bool folded = ace_93f3 && (selector.value_or(0u) & 0xf8000000u) == 0x38000000u;
+		const bool folded = ace_74df || (ace_93f3 && (selector.value_or(0u) & 0xf8000000u) == 0x38000000u);
 #endif
-		if (f7ca_indexed || ace_93f3 || ace_a209) {
+		if (f7ca_indexed || ace_93f3 || ace_a209 || ace_74df) {
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 			if (folded) {
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
@@ -8205,6 +8221,12 @@ private:
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_93F3)
 		if (NeoWorldMrt::IsAceIndexedGs93f3(draw) || NeoWorldMrt::IsStandaloneGs93f3(draw)) {
 			return {964u, 1096u, 0x93f3a1fc288233c7ull, 0xfdc835978ea01752ull};
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && \
+    defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+		if (NeoWorldMrt::IsAceIndexedGs74df(draw)) {
+			return {956u, 852u, 0x74df214777000cbbull, 0xd4505565fea463d6ull};
 		}
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_WIDE)
