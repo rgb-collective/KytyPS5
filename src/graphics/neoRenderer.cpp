@@ -380,6 +380,7 @@ void LogNeoVerbose(fmt::format_string<Args...> format, Args&&... args) {
 
 NeoRendererHandle g_live_renderer(nullptr, neo_renderer_close);
 
+
 struct DccPlane {
 	uint64_t address = 0;
 	uint32_t size    = 0;
@@ -452,6 +453,149 @@ void RecycleNeoPixels(NeoPixels&& pixels) {
 		g_recycled_pixels.push_back(std::move(pixels));
 	}
 }
+
+// Publishes a native color target to the guest's tiled memory.
+bool WriteNeoColor(uint64_t address, CompletedFrame& frame, std::string& failure) {
+	// Tiling stores each logical pixel at its place and leaves the padding between them
+	// alone, so it runs straight on the guest target. Going through a private tiled image
+	// instead means reading the padding first and copying all 33 MiB once more.
+	NeoError error {};
+	int32_t  status = NEO_RENDERER_OK;
+	const auto tile = [&] {
+		status = neo_renderer_tile_guest_rgba8(
+		    frame.width, frame.height, 0, frame.rgba.data(), frame.rgba.size(),
+		    reinterpret_cast<uint8_t*>(address), frame.tiled_bytes, error.data(), error.size());
+		if (status == NEO_RENDERER_OK && frame.dcc.size != 0) {
+			// The host rendered logical pixels. Publish them tiled with expanded PS5 DCC
+			// keys so guest consumers use the color bytes instead of a compressed payload.
+			std::memset(reinterpret_cast<void*>(frame.dcc.address), 0xff, frame.dcc.size);
+		}
+		return status == NEO_RENDERER_OK;
+	};
+	// The color and DCC pair is published as one step, as seen by other checked guest copies.
+	const bool pair = frame.dcc.size != 0;
+	const std::array ranges {
+	    LibKernel::Memory::GuestMemoryRange {address, frame.tiled_bytes},
+	    LibKernel::Memory::GuestMemoryRange {frame.dcc.address, frame.dcc.size},
+	};
+	if (!LibKernel::Memory::TryAccessGuestMemory(
+	        std::span(ranges).first(pair ? 2u : 1u), true, pair, tile)) {
+		failure = status != NEO_RENDERER_OK
+		              ? fmt::format("could not tile native color for GL2 writeback ({}): {}",
+		                            status, error.data())
+		              : pair ? "native GL2 writeback could not publish the color and DCC pair"
+		                     : "native GL2 writeback could not publish the tiled guest target";
+		return false;
+	}
+	frame.dirty = false;
+	LogNeoVerbose("Neo guest published tiled color target to {:#x} ({} bytes)\n",
+	              address, frame.tiled_bytes);
+	if (frame.dcc.size != 0) {
+		LogNeoVerbose("Neo guest published expanded DCC metadata to {:#x} ({} bytes)\n",
+		              frame.dcc.address, frame.dcc.size);
+	}
+	return true;
+}
+
+
+// With deferred draws, a native draw into a whole-page image returns while the GPU still runs
+// it, and the next draw is prepared meanwhile. Until this returns, code here must not read,
+// write, free or recycle an image that was given to a draw. It is called before every step that
+// can do so, or that tells the guest that earlier GPU work is complete.
+//
+// The guest follows most draws with a release label, and several times a frame with a flush of
+// its color target. Both say that the GPU work before them is complete, so while draws are
+// unfinished they are held back in order and carried out when the draws have settled. A held
+// flush has `size` zero and names the target: the target is tiled into guest memory once, at
+// its first held flush, with everything drawn since. All of this runs on the one Neo queue
+// thread.
+struct HeldGuestStore {
+	uint64_t                address;
+	std::array<uint8_t, 8u> bytes;
+	uint64_t                size;
+};
+std::string                 g_neo_settle_error;
+std::vector<HeldGuestStore> g_neo_held_stores;
+bool                        g_neo_draws_unfinished = false;
+// Images replaced while draws were unfinished. One of those draws may still write such an
+// image, so it is neither freed nor handed out again before they have settled.
+std::vector<NeoPixels> g_neo_replaced_pixels;
+
+void RetireNeoPixels(NeoPixels&& pixels) {
+	if (g_neo_draws_unfinished) {
+		g_neo_replaced_pixels.push_back(std::move(pixels));
+	} else {
+		RecycleNeoPixels(std::move(pixels));
+	}
+}
+
+bool SettleNeoDraws() {
+	if (!g_neo_draws_unfinished) {
+		return true;
+	}
+	g_neo_draws_unfinished = false;
+	const auto held        = std::exchange(g_neo_held_stores, {});
+	auto       replaced    = std::exchange(g_neo_replaced_pixels, {});
+#if defined(NEO_RENDERER_HAS_DEFERRED_DRAWS)
+	if (g_live_renderer) {
+		std::array<char, 512> error {};
+		if (neo_renderer_settle(g_live_renderer.get(), error.data(), error.size()) != NEO_RENDERER_OK) {
+			g_neo_settle_error = fmt::format("native draw did not complete: {}", error.data());
+			return false;
+		}
+	}
+#endif
+	for (auto& pixels: replaced) {
+		RecycleNeoPixels(std::move(pixels));
+	}
+	for (const auto& store: held) {
+		if (store.size == 0) {
+			const auto frame = g_live_frames.find(store.address);
+			if (frame != g_live_frames.end() && frame->second.dirty &&
+			    !WriteNeoColor(store.address, frame->second, g_neo_settle_error)) {
+				return false;
+			}
+			continue;
+		}
+		if (!LibKernel::Memory::TryStoreGuestMemory(store.address, store.bytes.data(), store.size)) {
+			g_neo_settle_error = fmt::format("held release label at {:#x} is no longer writable", store.address);
+			return false;
+		}
+	}
+	return true;
+}
+
+// The guest usually waits next for the label it has just released, which orders its own
+// commands and nothing else. Such a wait reads the held value. Unfinished draws write no guest
+// memory, so a word that no held label covers is read as it is.
+bool LoadGuestWordAfterNeoDraws(uint64_t address, void* data, uint64_t size) {
+	for (auto store = g_neo_held_stores.rbegin(); store != g_neo_held_stores.rend(); ++store) {
+		if (store->size != 0 && address < store->address + store->size && store->address < address + size) {
+			if (store->address != address || store->size < size || data == nullptr) {
+				// Partly covered: let guest memory catch up first.
+				return SettleNeoDraws() && LibKernel::Memory::TryLoadGuestMemoryWord(address, data, size);
+			}
+			std::memcpy(data, store->bytes.data(), size);
+			return true;
+		}
+	}
+	return LibKernel::Memory::TryLoadGuestMemoryWord(address, data, size);
+}
+
+bool StoreGuestWordAfterNeoDraws(uint64_t address, const void* data, uint64_t size) {
+	HeldGuestStore store {address, {}, size};
+	if (!g_neo_draws_unfinished || data == nullptr || size == 0 || size > store.bytes.size()) {
+		return SettleNeoDraws() && LibKernel::Memory::TryStoreGuestMemory(address, data, size);
+	}
+	// Refuse now what could not be stored later, as an immediate store would.
+	if (!LibKernel::Memory::CheckGuestMemoryRange(address, size, true)) {
+		return false;
+	}
+	std::memcpy(store.bytes.data(), data, size);
+	g_neo_held_stores.push_back(store);
+	return true;
+}
+
 
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY)
 struct VisibilityDepthPyramid {
@@ -5280,6 +5424,9 @@ public:
 				size_t failed = 0;
 				bool retry = false;
 				const auto draws = std::span(m_draws).subspan(m_next_draw, count);
+				if (!Settle()) {
+					return next;
+				}
 				if (DrawDirectSkinPointBatch(draws, failed, retry)) {
 					m_next_draw += count;
 					next += count;
@@ -5300,12 +5447,58 @@ public:
 	}
 #endif
 
+	bool Settle() {
+		if (!SettleNeoDraws()) {
+			m_error = g_neo_settle_error;
+			return false;
+		}
+		return true;
+	}
+
+	// True for the draws whose code here hands its images to the renderer without touching their
+	// pixels or reusing their storage. An image they replace is retired, not recycled. The
+	// renderer orders such a draw after the unfinished ones on the GPU, and finishes them itself
+	// first where its own CPU side reads an image. Every other draw starts from settled images.
+	static bool FollowsUnfinishedDraws(const NeoGraphics::FirstDraw& draw, const auto& prepared) {
+#if defined(NEO_RENDERER_HAS_GUEST_CULL) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+		if (prepared.world) {
+			return false;
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_ALPHA8)
+		if (prepared.alpha8) {
+			return false;
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_RAW_COLOR_CLEAR)
+		if (IsRawColorClear(draw, prepared.kind)) {
+			return false;
+		}
+#endif
+		static_cast<void>(draw);
+		switch (prepared.kind) {
+			case NativeDrawKind::FullTarget:
+			case NativeDrawKind::Rectangle:
+			case NativeDrawKind::Composite:
+			case NativeDrawKind::Indexed:
+			case NativeDrawKind::IndexedTextured:
+			case NativeDrawKind::VideoStrip:
+			case NativeDrawKind::CompositeStrip: return true;
+			default: return false;
+		}
+	}
+
 	bool Draw(const NeoGraphics::FirstDraw& draw) {
 		if (m_next_draw >= m_draws.size() || m_draws[m_next_draw].draw != &draw) {
 			m_error = "native draw did not match the preflight execution order";
 			return false;
 		}
 		auto&       prepared = m_draws[m_next_draw++];
+		if (FollowsUnfinishedDraws(draw, prepared)) {
+			g_neo_draws_unfinished = true;
+		} else if (!Settle()) {
+			return false;
+		}
 #if defined(NEO_RENDERER_HAS_GUEST_CULL) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
 		if (prepared.world) {
 			return DrawWorldMrt(*prepared.world, prepared.gs, prepared.ps,
@@ -5421,7 +5614,7 @@ public:
 			if (!initial_rgba.empty()) {
 				if (const auto replaced = g_live_frames.find(color.base_guest_va);
 				    replaced != g_live_frames.end()) {
-					RecycleNeoPixels(std::move(replaced->second.rgba));
+					RetireNeoPixels(std::move(replaced->second.rgba));
 				}
 				g_live_frames.insert_or_assign(
 				    color.base_guest_va,
@@ -5465,7 +5658,7 @@ public:
 			switch (NeedsWriteback(barrier, m_alpha8->address, Alpha8TiledBytes, {})) {
 				case Writeback::None: break;
 				case Writeback::Full:
-					if (!WriteAlpha8(*m_alpha8)) {
+					if (!Settle() || !WriteAlpha8(*m_alpha8)) {
 						return false;
 					}
 					break;
@@ -5482,7 +5675,9 @@ public:
 			switch (NeedsWriteback(barrier, address, frame.tiled_bytes, frame.dcc)) {
 				case Writeback::None: break;
 				case Writeback::Full:
-					if (!WriteColor(address, frame)) {
+					if (g_neo_draws_unfinished) {
+						g_neo_held_stores.push_back({address, {}, 0u});
+					} else if (!WriteColor(address, frame)) {
 						return false;
 					}
 					break;
@@ -5495,6 +5690,9 @@ public:
 	}
 
 	bool CopyDma(const NeoQueue::DmaCopy& copy) {
+		if (!Settle()) {
+			return false;
+		}
 		std::vector<uint8_t> bytes(copy.bytes);
 		if (!LibKernel::Memory::TryCopyGuestMemory(copy.source, bytes.data(), bytes.size()) ||
 		    !LibKernel::Memory::TryCopyToGuestMemory(copy.destination, bytes.data(), bytes.size())) {
@@ -5526,6 +5724,9 @@ public:
 	}
 
 	bool Flip(const NeoQueue::Flip& flip) {
+		if (!Settle()) {
+			return false;
+		}
 		if (m_trace_frame_id == 0u) {
 			m_trace_frame_id = Common::NeoTrace::NextFrameId();
 		}
@@ -16516,29 +16717,30 @@ private:
 		}
 #if defined(NEO_RENDERER_HAS_GUEST_STRIP)
 		if (video_strip) {
-			// Reused for every strip: a fresh 33 MiB vector per draw costs more in page faults
-			// and zeroing than the copy it receives.
-			static thread_local std::vector<uint8_t> scratch;
-			if (scratch.size() < prepared.tiled_bytes) {
-				scratch.resize(prepared.tiled_bytes);
-			}
-			const std::span<uint8_t> tiled(scratch.data(), prepared.tiled_bytes);
-			if (!LibKernel::Memory::TryCopyGuestMemory(color.base_guest_va, tiled.data(),
-			                                            tiled.size()) ||
-			    !LibKernel::Memory::TryCopyGuestMemory(address, metadata.data(), metadata.size()) ||
-			    !std::ranges::all_of(metadata, [](uint8_t byte) { return byte == 0xff; })) {
-				return "native video strip scratch pixels or expanded keys changed before capture";
-			}
 			// The strip blends and can preserve earlier pixels. Pull them from checked guest
 			// backing instead of assuming the last private frame still matches CPU writes.
-			// Detiling writes every logical pixel, so a recycled image needs no clearing.
+			// Detiling writes every logical pixel, so a recycled image needs no clearing, and it
+			// reads the guest target in place: a private tiled copy would be 33 MiB more to move.
 			prepared.initial_rgba = TakeNeoPixels(size_t {color.width} * color.height * 4u);
-			NeoError error {};
-			if (neo_renderer_detile_guest_rgba8(
-			        color.width, color.height, 0, tiled.data(), tiled.size(),
-			        prepared.initial_rgba.data(), prepared.initial_rgba.size(), error.data(),
-			        error.size()) != NEO_RENDERER_OK) {
-				return "native video strip scratch could not be detiled from the expanded guest view";
+			int32_t    detiled = NEO_RENDERER_OK;
+			const auto detile  = [&] {
+				NeoError error {};
+				detiled = neo_renderer_detile_guest_rgba8(
+				    color.width, color.height, 0, reinterpret_cast<const uint8_t*>(color.base_guest_va),
+				    prepared.tiled_bytes, prepared.initial_rgba.data(), prepared.initial_rgba.size(),
+				    error.data(), error.size());
+				return detiled == NEO_RENDERER_OK;
+			};
+			const std::array ranges {
+			    LibKernel::Memory::GuestMemoryRange {color.base_guest_va, prepared.tiled_bytes}};
+			if (!LibKernel::Memory::TryAccessGuestMemory(ranges, false, false, detile)) {
+				return detiled != NEO_RENDERER_OK
+				           ? "native video strip scratch could not be detiled from the expanded guest view"
+				           : "native video strip scratch pixels or expanded keys changed before capture";
+			}
+			if (!LibKernel::Memory::TryCopyGuestMemory(address, metadata.data(), metadata.size()) ||
+			    !std::ranges::all_of(metadata, [](uint8_t byte) { return byte == 0xff; })) {
+				return "native video strip scratch pixels or expanded keys changed before capture";
 			}
 		}
 #endif
@@ -20240,71 +20442,8 @@ private:
 #endif
 	}
 
-	// Bytes at the start of a tiled RGBA8 target that hold nothing but logical pixels. A 64 KiB
-	// render-target block spans 128 x 128 four-byte pixels and blocks are stored row by row, so
-	// when the width fills whole blocks, every band of blocks above the last partial one is
-	// completely rewritten by tiling and its old guest contents need not be read first.
-	static size_t TiledColorPrefix(const CompletedFrame& frame) {
-		constexpr uint64_t BlockSide  = 128;
-		constexpr uint64_t BlockBytes = 65536;
-		const uint64_t     columns    = (frame.width + BlockSide - 1) / BlockSide;
-		const uint64_t     bands      = (frame.height + BlockSide - 1) / BlockSide;
-		if (frame.width % BlockSide != 0 || columns * bands * BlockBytes != frame.tiled_bytes) {
-			return 0;
-		}
-		return static_cast<size_t>(frame.height / BlockSide * columns * BlockBytes);
-	}
-
 	bool WriteColor(uint64_t address, CompletedFrame& frame) {
-		// One scratch image serves every writeback: a fresh 33 MiB vector per call costs more in
-		// page faults and zeroing than the tiling itself.
-		static thread_local std::vector<uint8_t> scratch;
-		if (scratch.size() < frame.tiled_bytes) {
-			scratch.resize(frame.tiled_bytes);
-		}
-		const std::span<uint8_t> tiled(scratch.data(), frame.tiled_bytes);
-		// Only the padding keeps its guest contents, so only the part that has padding is read.
-		const size_t prefix = TiledColorPrefix(frame);
-		if (prefix != tiled.size() &&
-		    !LibKernel::Memory::TryCopyGuestMemory(address + prefix, tiled.data() + prefix,
-		                                           tiled.size() - prefix)) {
-			m_error = "native GL2 writeback could not read guest target padding";
-			return false;
-		}
-		NeoError   error {};
-		const auto status = neo_renderer_tile_guest_rgba8(
-		    frame.width, frame.height, 0, frame.rgba.data(), frame.rgba.size(), tiled.data(),
-		    tiled.size(), error.data(), error.size());
-		if (status != NEO_RENDERER_OK) {
-			m_error = fmt::format("could not tile native color for GL2 writeback ({}): {}", status,
-			                      error.data());
-			return false;
-		}
-		if (frame.dcc.size != 0) {
-			// The host rendered logical pixels. Publish them tiled with expanded PS5 DCC
-			// keys so guest consumers use the color bytes instead of a compressed payload.
-			const std::vector<uint8_t> metadata(frame.dcc.size, 0xffu);
-			const std::array writes {
-			    LibKernel::Memory::GuestMemoryWrite {address, tiled.data(), tiled.size()},
-			    LibKernel::Memory::GuestMemoryWrite {frame.dcc.address, metadata.data(),
-			                                        metadata.size()},
-			};
-			if (!LibKernel::Memory::TryCopyToGuestMemory(writes)) {
-				m_error = "native GL2 writeback could not publish the color and DCC pair";
-				return false;
-			}
-		} else if (!LibKernel::Memory::TryCopyToGuestMemory(address, tiled.data(), tiled.size())) {
-			m_error = "native GL2 writeback could not publish the tiled guest target";
-			return false;
-		}
-		frame.dirty = false;
-		LogNeoVerbose("Neo guest published tiled color target to {:#x} ({} bytes)\n",
-		              address, tiled.size());
-		if (frame.dcc.size != 0) {
-			LogNeoVerbose("Neo guest published expanded DCC metadata to {:#x} ({} bytes)\n",
-			              frame.dcc.address, frame.dcc.size);
-		}
-		return true;
+		return WriteNeoColor(address, frame, m_error);
 	}
 
 	std::vector<PreparedDraw>            m_draws;
@@ -23745,13 +23884,15 @@ bool RunLiveGraphicsPlan(std::stop_token stop, LiveGraphicsSubmission& submissio
     defined(NEO_RENDERER_HAS_GUEST_STREAM_SKIN)
 	    .dispatch =
 	        [](void* user, const NeoQueue::DirectCompute& dispatch) {
-		        return static_cast<LiveGraphicsSubmission*>(user)->Dispatch(dispatch);
+		        auto* live = static_cast<LiveGraphicsSubmission*>(user);
+		        return live->Settle() && live->Dispatch(dispatch);
 	        },
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORKLIST) || defined(NEO_RENDERER_HAS_GUEST_CULL)
 	    .dispatch_indirect =
 	        [](void* user, const NeoQueue::IndirectCompute& dispatch) {
-		        return static_cast<LiveGraphicsSubmission*>(user)->DispatchIndirect(dispatch);
+		        auto* live = static_cast<LiveGraphicsSubmission*>(user);
+		        return live->Settle() && live->DispatchIndirect(dispatch);
 	        },
 #endif
 	    .flip =
@@ -23766,11 +23907,13 @@ bool RunLiveGraphicsPlan(std::stop_token stop, LiveGraphicsSubmission& submissio
 			        default: return Step::Error;
 		        }
 	        },
-	    .interrupt = [](void*, uint32_t event, uint32_t context) {
-		    return AgcDriver::TriggerNeoGraphicsEop(event, context);
+	    .interrupt = [](void* user, uint32_t event, uint32_t context) {
+		    // The interrupt tells the guest that the GPU work before it is complete.
+		    return static_cast<LiveGraphicsSubmission*>(user)->Settle() &&
+		           AgcDriver::TriggerNeoGraphicsEop(event, context);
 	    },
-	    .read_word            = LibKernel::Memory::TryLoadGuestMemoryWord,
-	    .store_word           = LibKernel::Memory::TryStoreGuestMemory,
+	    .read_word            = LoadGuestWordAfterNeoDraws,
+	    .store_word           = StoreGuestWordAfterNeoDraws,
 	    .read_reference_clock = Sync::ReadReferenceClock,
 	    .dma_copy =
 	        [](void* user, const DmaCopy& copy) {
@@ -23779,12 +23922,14 @@ bool RunLiveGraphicsPlan(std::stop_token stop, LiveGraphicsSubmission& submissio
 #if defined(NEO_RENDERER_HAS_GUEST_CULL)
 	    .draw_indirect =
 	        [](void* user, const IndirectDraw& draw) {
-		        return static_cast<LiveGraphicsSubmission*>(user)->DrawIndirectPoint(draw);
+		        auto* live = static_cast<LiveGraphicsSubmission*>(user);
+		        return live->Settle() && live->DrawIndirectPoint(draw);
 	        },
 #if defined(NEO_RENDERER_HAS_GUEST_INDIRECT_POINT_BATCH) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_RECTANGLE)
 	    .draw_indirect_batch =
 	        [](void* user, std::span<const OrderedOperation> operations) {
-		        return static_cast<LiveGraphicsSubmission*>(user)->DrawIndirectPointBatch(operations);
+		        auto* live = static_cast<LiveGraphicsSubmission*>(user);
+		        return live->Settle() ? live->DrawIndirectPointBatch(operations) : std::optional<size_t> {0u};
 	        },
 #endif
 #endif
@@ -23796,13 +23941,19 @@ bool RunLiveGraphicsPlan(std::stop_token stop, LiveGraphicsSubmission& submissio
 #endif
 	    .draw_indexed_indirect =
 	        [](void* user, const IndexedIndirectDraw& draw) {
-		        return static_cast<LiveGraphicsSubmission*>(user)->DrawIndexedIndirect(draw);
+		        auto* live = static_cast<LiveGraphicsSubmission*>(user);
+		        return live->Settle() && live->DrawIndexedIndirect(draw);
 	        },
 	};
 	size_t blocked_cursor = plan.operations.size();
 	std::chrono::steady_clock::time_point deadline {};
 	while (!stop.stop_requested()) {
-		const auto progress = RunGraphics(plan, cursor, callbacks);
+		auto progress = RunGraphics(plan, cursor, callbacks);
+		// No draw stays unfinished when the plan returns to the queue: other work runs before
+		// it resumes, and a completed plan means completed GPU work.
+		if (!submission.Settle() && progress.state != Step::Error) {
+			progress.state = Step::Error;
+		}
 		if (progress.state == Step::Complete) {
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && \
     defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
@@ -26354,6 +26505,9 @@ void InitializeNeoGuestRenderer() {
 		StopNeoGuest(fmt::format("could not initialize the native renderer: {}", error.data()));
 	}
 	const bool direct = NeoDirectDrive::GetMode() != NeoDirectDrive::Mode::Off;
+#if defined(NEO_RENDERER_HAS_DEFERRED_DRAWS)
+	neo_renderer_set_deferred_draws(g_live_renderer.get(), 1u);
+#endif
 	g_live_queue = std::make_shared<NeoEngineQueue>(direct ? NeoDirectDrive::SubmitGraphics : SubmitNeoGraphics);
 	std::fputs(direct ? "Neo guest renderer initialized using direct-drive AMD commands\n"
 	                  : "Neo guest renderer initialized using native AMD commands\n",

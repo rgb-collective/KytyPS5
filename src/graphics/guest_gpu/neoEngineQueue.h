@@ -1,6 +1,9 @@
 #ifndef GRAPHICS_GUEST_GPU_NEO_ENGINE_QUEUE_H_
 #define GRAPHICS_GUEST_GPU_NEO_ENGINE_QUEUE_H_
 
+#ifdef __linux__
+#include <pthread.h>
+#endif
 #include "graphics/guest_gpu/neoQueue.h"
 
 #include <chrono>
@@ -127,6 +130,9 @@ public:
 
 private:
 	void Run(std::stop_token stop) {
+#ifdef __linux__
+		pthread_setname_np(pthread_self(), "NeoQueue");
+#endif
 		s_current_worker = this;
 		while (!stop.stop_requested()) {
 			PumpCompute(stop);

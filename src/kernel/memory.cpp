@@ -872,6 +872,27 @@ bool TryCopyToGuestMemory(std::span<const GuestMemoryWrite> writes) {
 	return true;
 }
 
+bool TryAccessGuestMemory(std::span<const GuestMemoryRange> ranges, bool writable, bool exclusive,
+                          const std::function<bool()>& access) {
+	if (g_gpu_resources != nullptr || ranges.empty() || !access) {
+		return false;
+	}
+	std::shared_lock shared(g_memory_state_mutex, std::defer_lock);
+	std::unique_lock unique(g_memory_state_mutex, std::defer_lock);
+	if (exclusive) {
+		unique.lock();
+	} else {
+		shared.lock();
+	}
+	const auto mode = writable ? VirtualMemory::Mode::Write : VirtualMemory::Mode::Read;
+	for (const auto& range: ranges) {
+		if (!IsGuestMemoryAccessibleLocked(range.address, range.size, mode)) {
+			return false;
+		}
+	}
+	return access();
+}
+
 bool CheckGuestMemoryRange(uint64_t vaddr, uint64_t size, bool writable) {
 	if (g_gpu_resources != nullptr) {
 		return false;

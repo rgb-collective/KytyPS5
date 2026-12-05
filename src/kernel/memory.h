@@ -155,6 +155,17 @@ struct GuestMemoryWrite {
 	uint64_t    size;
 };
 [[nodiscard]] bool TryCopyToGuestMemory(std::span<const GuestMemoryWrite> writes);
+struct GuestMemoryRange {
+	uint64_t address;
+	uint64_t size;
+};
+// Runs `access` while every range is committed guest memory with the wanted access and its
+// mappings are stable, so the caller can read or produce large images in place instead of through
+// a private copy. Guest addresses are host addresses. With `exclusive`, no other checked guest
+// copy runs meanwhile. Returns false without running `access` if a range is not accessible,
+// and otherwise what `access` returns. Only usable when the Vulkan page tracker is inactive.
+[[nodiscard]] bool TryAccessGuestMemory(std::span<const GuestMemoryRange> ranges, bool writable,
+                                        bool exclusive, const std::function<bool()>& access);
 [[nodiscard]] bool CheckGuestMemoryRange(uint64_t vaddr, uint64_t size, bool writable);
 // Reads or writes one aligned 32- or 64-bit GPU label with acquire or release ordering.
 [[nodiscard]] bool CheckGuestMemoryWord(uint64_t vaddr, uint64_t size, bool writable);
