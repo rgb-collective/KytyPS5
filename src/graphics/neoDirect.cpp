@@ -90,6 +90,12 @@ struct State {
 	// that a program this GPU cannot finish is named when it stops the run.
 	bool                                                               prove      = false;
 	bool                                                               describe   = false;
+	// KYTY_NEO_DIRECT_TRACE=<first>,<last>: frames whose draws and dispatches are listed in the dump
+	// directory, one file per frame, with the targets and depth state of each draw.
+	uint64_t                                                           trace_first = 1;
+	uint64_t                                                           trace_last  = 0;
+	FILE*                                                              trace_file  = nullptr;
+	uint64_t                                                           trace_frame = 0;
 	// What has been recorded since the last flush, kept while operations are described.
 	std::vector<std::string>                                           recorded;
 	// User data of the last dispatch, for the buffers it names when it fails.
@@ -207,6 +213,24 @@ void Record(std::string op) {
 	}
 }
 
+bool Tracing() {
+	return g.frames >= g.trace_first && g.frames <= g.trace_last && !g.dump_dir.empty();
+}
+
+void Trace(const std::string& line) {
+	if (g.trace_file == nullptr || g.trace_frame != g.frames) {
+		if (g.trace_file != nullptr) {
+			std::fclose(g.trace_file);
+		}
+		g.trace_frame = g.frames;
+		g.trace_file  = std::fopen(fmt::format("{}/trace-{:05}.txt", g.dump_dir, g.frames).c_str(), "a");
+	}
+	if (g.trace_file != nullptr) {
+		std::fprintf(g.trace_file, "%s\n", line.c_str());
+		std::fflush(g.trace_file);
+	}
+}
+
 // Writes what the failed submission held next to the frame dumps.
 void DumpRecorded() {
 	if (!g.dump_dir.empty()) {
@@ -290,7 +314,12 @@ void EnsureOpen() {
 	g.watched = hashes("KYTY_NEO_DIRECT_PACKETS");
 	g.alone   = hashes("KYTY_NEO_DIRECT_ALONE");
 	g.ordered = hashes("KYTY_NEO_DIRECT_ORDERED");
-	g.describe   = g.log_ops || g.flush_each || g.prove;
+	if (const char* text = std::getenv("KYTY_NEO_DIRECT_TRACE")) {
+		char* end     = nullptr;
+		g.trace_first = std::strtoull(text, &end, 0);
+		g.trace_last  = *end == ',' ? std::strtoull(end + 1, nullptr, 0) : g.trace_first;
+	}
+	g.describe   = g.log_ops || g.flush_each || g.prove || g.trace_last >= g.trace_first;
 	if (const char* dir = std::getenv("KYTY_NEO_DIRECT_DUMP")) {
 		g.dump_dir = dir;
 	}
@@ -677,6 +706,13 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 			Log("{}", g.last_op);
 		}
 		Record(g.last_op);
+		if (Tracing()) {
+			auto line = g.last_op + " user";
+			for (uint32_t slot = 0; slot < 12; ++slot) {
+				line += fmt::format(" {:x}", sh.Or(Pm4::COMPUTE_USER_DATA_0 + slot));
+			}
+			Trace(line);
+		}
 	}
 	if (!Driving()) {
 		return;
@@ -905,9 +941,28 @@ void DumpTargets() {
 		const auto path    = fmt::format("{}/target-{:05}-{:x}-{}x{}-f{:x}-m{:x}.ppm", g.dump_dir, g.frames, address,
 		                                 width, height, format, mode);
 		WritePpm(path, rgba.data(), width, height, 2);
-		Log("target {:#x}: {}x{} format {:#x} mode {:#x}, {} of {} elements nonzero -> {}", address, width, height,
-		    format, mode, nonzero, raw.size(), path);
+		Log("target {:#x}: {}x{} format {:#x} mode {:#x} info {:#x} meta {:#x}, {} of {} elements nonzero -> {}", address,
+		    width, height, format, mode, target.info, target.Meta(), nonzero, raw.size(), path);
 		++written;
+		// KYTY_NEO_DIRECT_DUMP_TARGETS=raw: the same memory read without its compression metadata as
+		// well, to tell a surface that is empty from one whose metadata is read wrongly.
+		static const bool both = [] {
+			const char* text = std::getenv("KYTY_NEO_DIRECT_DUMP_TARGETS");
+			return text != nullptr && std::string_view(text) == "raw";
+		}();
+		if (both && target.Meta() != 0) {
+			if (!ReadSurface(address, width, height, mode, 0, 0, raw)) {
+				Log("{}", g.error);
+				g.error.clear();
+				return;
+			}
+			ConvertRows(raw, format, (target.info >> 11u) & 3u, rgba);
+			WritePpm(fmt::format("{}/target-{:05}-{:x}-{}x{}-f{:x}-m{:x}-raw.ppm", g.dump_dir, g.frames, address, width,
+			                     height, format, mode),
+			         rgba.data(), width, height, 2);
+			Log("target {:#x} without metadata: {} of {} elements nonzero", address,
+			    std::ranges::count_if(raw, [](uint32_t value) { return value != 0; }), raw.size());
+		}
 	}
 }
 
@@ -1277,6 +1332,41 @@ private:
 		}
 	}
 
+	void TraceDraw(const QueueState& state, std::span<const uint32_t> packet, bool bound) {
+		const auto& cx   = state.context;
+		auto        line = fmt::format("{}{} |", g.last_op, bound ? "" : " (skipped)");
+		for (const auto& program: state.bound) {
+			line += program.valid ? fmt::format(" {:016x}", program.hash) : std::string(" -");
+		}
+		line += " | words";
+		for (size_t index = 1; index < packet.size() && index < 7; ++index) {
+			line += fmt::format(" {:#x}", packet[index]);
+		}
+		const auto mask = cx.Or(Pm4::CB_TARGET_MASK);
+		line += fmt::format(" | cb mask {:#x}/{:#x} ctl {:#x}", mask, cx.Or(Pm4::CB_SHADER_MASK),
+		                    cx.Or(Pm4::CB_COLOR_CONTROL));
+		for (uint32_t slot = 0; slot < 8; ++slot) {
+			if (((mask >> (slot * 4u)) & 0xfu) != 0) {
+				line += fmt::format(" {}:{:#x}", slot,
+				                    (uint64_t {cx.Or(Pm4::CB_COLOR0_BASE + slot * 15u)} << 8u) |
+				                        (uint64_t {cx.Or(Pm4::CB_COLOR0_BASE_EXT + slot) & 0xffu} << 40u));
+			}
+		}
+		line += fmt::format(
+		    " | db z {:#x} info {:#x} stencil {:#x} htile {:#x} depth {:#x} render {:#x} override {:#x} shader {:#x} "
+		    "stencil {:#x} ref {:#x} size {:#x}",
+		    (uint64_t {cx.Or(Pm4::DB_Z_WRITE_BASE)} << 8u) | (uint64_t {cx.Or(Pm4::DB_Z_WRITE_BASE_HI) & 0xffu} << 40u),
+		    cx.Or(Pm4::DB_Z_INFO), cx.Or(Pm4::DB_STENCIL_INFO),
+		    (uint64_t {cx.Or(Pm4::DB_HTILE_DATA_BASE)} << 8u) |
+		        (uint64_t {cx.Or(Pm4::DB_HTILE_DATA_BASE_HI) & 0xffu} << 40u),
+		    cx.Or(Pm4::DB_DEPTH_CONTROL), cx.Or(Pm4::DB_RENDER_CONTROL), cx.Or(Pm4::DB_RENDER_OVERRIDE),
+		    cx.Or(Pm4::DB_SHADER_CONTROL), cx.Or(Pm4::DB_STENCIL_CONTROL), cx.Or(Pm4::DB_STENCILREFMASK),
+		    cx.Or(Pm4::DB_DEPTH_SIZE_XY));
+		line += fmt::format(" | vp {:#x} {:#x} su {:#x}", cx.Or(Pm4::PA_CL_VPORT_XSCALE),
+		                    cx.Or(Pm4::PA_CL_VPORT_YSCALE), cx.Or(Pm4::PA_SU_SC_MODE_CNTL));
+		Trace(line);
+	}
+
 	void Draw(std::span<const uint32_t> packet) {
 		auto& state = *m_state;
 		TrackTargets(state.context);
@@ -1293,6 +1383,9 @@ private:
 		}
 		if (g.describe && bound) {
 			Record(g.last_op);
+		}
+		if (Tracing()) {
+			TraceDraw(state, packet, bound);
 		}
 		if (!bound) {
 			++g.census.skipped;
