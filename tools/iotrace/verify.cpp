@@ -75,8 +75,8 @@ int main(int argc, char** argv) {
 		if (line.rfind("r,", 0) != 0 || checked >= max_records) {
 			continue;
 		}
-		auto f = Split(line, 15);
-		if (f.size() != 15 || f[1] == "open") {
+		auto f = Split(line, 14);
+		if (f.size() != 14 || f[1] == "open") {
 			continue;
 		}
 		const auto     id        = static_cast<uint32_t>(std::stoul(f[2]));
@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
 		const uint64_t requested = std::stoull(f[8]);
 		const uint64_t returned  = std::stoull(f[9]);
 		const int64_t  result    = std::stoll(f[10]);
-		const uint64_t hash      = std::stoull(f[14], nullptr, 16);
+		const uint64_t hash      = std::stoull(f[13], nullptr, 16);
 		auto&          s         = stats[f[1]];
 		s.records++;
 		s.bytes += returned;
