@@ -5,6 +5,7 @@
 #include "common/stringUtils.h"
 #include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
+#include "kernel/ioTrace.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -581,6 +583,7 @@ struct CommandBufferState {
 		uint64_t destination = 0;
 		uint64_t size        = 0;
 		uint64_t file_offset = 0;
+		uint8_t  opcode      = 0x17;
 	};
 	struct KernelEventCommand {
 		uint64_t eq   = 0;
@@ -929,7 +932,7 @@ static int AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32_
 	            static_cast<size_t>(record_size));
 	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), &opcode, sizeof(opcode));
 	state.commands.push_back({record_offset, CommandBufferState::ReadFileCommand {
-	                                             file_id, destination, size, file_offset}});
+	                                             file_id, destination, size, file_offset, opcode}});
 	CommitCommandBufferRecord(command_buffer, state, record_size);
 	state.gather_scatter_valid       = true;
 	state.gather_scatter_file_id     = file_id;
@@ -1015,9 +1018,20 @@ static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command
 }
 
 static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t file_offset,
-                               uint64_t destination, uint64_t size, uint64_t* bytes_read);
+                               uint64_t destination, uint64_t size, uint64_t* bytes_read,
+                               uint64_t* open_ns = nullptr,
+                               LibKernel::IoTrace::Hasher* hasher = nullptr);
 
-static int ExecuteCommand(const CommandBufferState::Command& entry) {
+static LibKernel::IoTrace::ReadPath AprTracePath(uint8_t opcode) {
+	switch (opcode) {
+		case 0x18: return LibKernel::IoTrace::ReadPath::AprGather;
+		case 0x19: return LibKernel::IoTrace::ReadPath::AprScatter;
+		case 0x1a: return LibKernel::IoTrace::ReadPath::AprGatherScatter;
+		default: return LibKernel::IoTrace::ReadPath::AprRead;
+	}
+}
+
+static int ExecuteCommand(const CommandBufferState::Command& entry, uint64_t submit_ns) {
 	if (const auto* payload = std::get_if<CommandBufferState::ReadFileCommand>(&entry.data)) {
 		const auto& command = *payload;
 		std::filesystem::path host_path;
@@ -1026,9 +1040,40 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 			return LibKernel::KERNEL_ERROR_ENOENT;
 		}
 
-		uint64_t bytes_read = 0;
-		auto     result = ReadHostFileToGuest(host_path, command.file_offset, command.destination,
-		                                      command.size, &bytes_read);
+		uint64_t   bytes_read = 0;
+		const bool trace      = LibKernel::IoTrace::Enabled();
+		if (trace) {
+			std::optional<LibKernel::IoTrace::Hasher> hasher;
+			if (LibKernel::IoTrace::HashEnabled()) {
+				hasher.emplace();
+			}
+			LibKernel::IoTrace::Record record;
+			record.path     = AprTracePath(command.opcode);
+			record.start_ns = LibKernel::IoTrace::NowNs();
+			record.queue_ns = record.start_ns > submit_ns ? record.start_ns - submit_ns : 0;
+			const auto result =
+			    ReadHostFileToGuest(host_path, command.file_offset, command.destination,
+			                        command.size, &bytes_read, &record.open_ns,
+			                        hasher ? &*hasher : nullptr);
+			record.dur_ns    = LibKernel::IoTrace::NowNs() - record.start_ns;
+			record.file      = LibKernel::IoTrace::FileId(host_path);
+			record.offset    = command.file_offset;
+			record.requested = command.size;
+			record.returned  = bytes_read;
+			record.result    = result;
+			record.hash      = hasher && bytes_read != 0 ? hasher->Digest() : 0;
+			LibKernel::IoTrace::Add(record);
+			if (result != OK) {
+				LOGF("\tAPR submit read failed: id=0x%08" PRIx32 ", result=0x%08" PRIx32
+				     ", path=%s\n",
+				     command.file_id, static_cast<uint32_t>(result),
+				     Common::PathToString(host_path).c_str());
+				return result;
+			}
+			return OK;
+		}
+		auto result = ReadHostFileToGuest(host_path, command.file_offset, command.destination,
+		                                  command.size, &bytes_read);
 		static std::atomic<uint32_t> s_logged_dlc_reads {0};
 		if (host_path.filename() == "re_dlc_000.pak" && s_logged_dlc_reads.fetch_add(1) < 32) {
 			LOGF("\tAPR read dlc: id=0x%08" PRIx32 ", offset=0x%016" PRIx64 ", size=0x%016" PRIx64
@@ -1088,6 +1133,7 @@ struct Submission {
 	size_t                                   cursor = 0;
 	void*                                    result = nullptr;
 	uint32_t                                 id     = 0;
+	uint64_t                                 submit_ns = 0;
 };
 
 static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
@@ -1162,7 +1208,7 @@ private:
 			uint32_t error_offset = 0;
 			if (submission.cursor < submission.commands.size()) {
 				const auto& command = submission.commands[submission.cursor++];
-				result              = ExecuteCommand(command);
+				result              = ExecuteCommand(command, submission.submit_ns);
 				if (result != OK) {
 					error_offset = static_cast<uint32_t>(command.record_offset);
 				}
@@ -1219,7 +1265,8 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	static CommandEngine apr_engine(7);
 	static CommandEngine amm_engine(3);
 	(amm ? amm_engine : apr_engine)
-	    .Submit(priority, {std::move(state.commands), 0, result, id});
+	    .Submit(priority, {std::move(state.commands), 0, result, id,
+	                       LibKernel::IoTrace::Enabled() ? LibKernel::IoTrace::NowNs() : 0});
 	return OK;
 }
 
@@ -1242,7 +1289,8 @@ static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) 
 }
 
 static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t file_offset,
-                               uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+                               uint64_t destination, uint64_t size, uint64_t* bytes_read,
+                               uint64_t* open_ns, LibKernel::IoTrace::Hasher* hasher) {
 	if (bytes_read == nullptr) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
@@ -1255,8 +1303,13 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 		return LibKernel::KERNEL_ERROR_EFAULT;
 	}
 
-	Common::File file;
-	if (!file.Open(host_path, Common::File::Mode::Read)) {
+	Common::File   file;
+	const uint64_t open_start = open_ns != nullptr ? LibKernel::IoTrace::NowNs() : 0;
+	const bool     opened     = file.Open(host_path, Common::File::Mode::Read);
+	if (open_ns != nullptr) {
+		*open_ns = LibKernel::IoTrace::NowNs() - open_start;
+	}
+	if (!opened) {
 		LOGF("\tAPR read missing host file: %s\n", Common::PathToString(host_path).c_str());
 		return LibKernel::KERNEL_ERROR_ENOENT;
 	}
@@ -1290,6 +1343,9 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 			break;
 		}
 		std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.data(), read);
+		if (hasher != nullptr) {
+			hasher->Update(buffer.data(), read);
+		}
 		*bytes_read += read;
 	}
 

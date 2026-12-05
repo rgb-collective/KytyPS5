@@ -10,6 +10,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "kernel/descriptors.h"
+#include "kernel/ioTrace.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -82,6 +83,7 @@ struct File {
 	Common::Mutex                       mutex;
 	std::vector<uint8_t>                dirents;
 	uint64_t                            dents_offset;
+	uint32_t                            trace_id = 0;
 };
 
 class FileDescriptors {
@@ -581,7 +583,18 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 			LOGF_COLOR(result ? Log::Color::Green : Log::Color::Red, "\tCreate: %s, %s\n",
 			           Common::PathToString(file->real_name).c_str(), result ? "[ok]" : "[fail]");
 		} else {
+			const uint64_t open_start = IoTrace::Enabled() ? IoTrace::NowNs() : 0;
 			result = file->f.Open(file->real_name, rw_mode);
+			if (IoTrace::Enabled()) {
+				file->trace_id = IoTrace::FileId(file->real_name);
+				IoTrace::Record record;
+				record.path     = IoTrace::ReadPath::Open;
+				record.start_ns = open_start;
+				record.dur_ns   = IoTrace::NowNs() - open_start;
+				record.file     = file->trace_id;
+				record.result   = result ? 0 : -1;
+				IoTrace::Add(record);
+			}
 
 			LOGF_COLOR(result ? Log::Color::Green : Log::Color::Red, "\tOpen: %s, %s\n",
 			           Common::PathToString(file->real_name).c_str(), result ? "[ok]" : "[fail]");
@@ -659,6 +672,64 @@ int KYTY_SYSV_ABI KernelFcntl(int d, int command, int arg) {
 	}
 }
 
+static uint32_t TraceFileId(File* file) {
+	if (file->trace_id == 0) {
+		file->trace_id = IoTrace::FileId(file->real_name);
+	}
+	return file->trace_id;
+}
+
+// Called with file->mutex held, right after the host read.
+static void TraceFileRead(File* file, IoTrace::ReadPath path, uint64_t start_ns, uint64_t offset,
+                          uint64_t requested, uint32_t returned, bool invalid, const void* buf) {
+	IoTrace::Record record;
+	record.path      = path;
+	record.start_ns  = start_ns;
+	record.dur_ns    = IoTrace::NowNs() - start_ns;
+	record.file      = TraceFileId(file);
+	record.offset    = offset;
+	record.requested = requested;
+	record.returned  = returned;
+	record.result    = invalid ? KERNEL_ERROR_EIO : static_cast<int32_t>(returned);
+	record.iovcnt    = 1;
+	if (IoTrace::HashEnabled() && returned != 0) {
+		IoTrace::Hasher hasher;
+		hasher.Update(buf, returned);
+		record.hash = hasher.Digest();
+	}
+	IoTrace::Add(record);
+}
+
+static void TraceFileReadv(File* file, uint64_t start_ns, uint64_t offset, uint64_t requested,
+                           uint64_t returned, const std::vector<KernelIovec>& buffers) {
+	IoTrace::Record record;
+	record.path      = IoTrace::ReadPath::Preadv;
+	record.start_ns  = start_ns;
+	record.dur_ns    = IoTrace::NowNs() - start_ns;
+	record.file      = TraceFileId(file);
+	record.offset    = offset;
+	record.requested = requested;
+	record.returned  = returned;
+	record.result    = static_cast<int32_t>(returned);
+	record.iovcnt    = static_cast<uint32_t>(buffers.size());
+	if (IoTrace::HashEnabled() && returned != 0) {
+		IoTrace::Hasher hasher;
+		uint64_t        left = returned;
+		for (const auto& buffer: buffers) {
+			const auto n = std::min<uint64_t>(left, buffer.iov_len);
+			if (n != 0) {
+				hasher.Update(buffer.iov_base, n);
+			}
+			left -= n;
+			if (left == 0) {
+				break;
+			}
+		}
+		record.hash = hasher.Digest();
+	}
+	IoTrace::Add(record);
+}
+
 int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	PRINT_NAME();
 
@@ -711,9 +782,15 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	const auto remaining  = pos < file_size ? file_size - pos : 0;
 	Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf),
 	                         std::min<uint64_t>(nbytes, remaining));
-	uint32_t bytes_read = 0;
+	uint32_t       bytes_read = 0;
+	const bool     trace      = IoTrace::Enabled();
+	const uint64_t trace_t0   = trace ? IoTrace::NowNs() : 0;
 	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
+	if (trace) {
+		TraceFileRead(file, IoTrace::ReadPath::Read, trace_t0, pos, nbytes, bytes_read,
+		              is_invalid, buf);
+	}
 
 	file->mutex.Unlock();
 
@@ -838,10 +915,16 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	    static_cast<uint64_t>(offset) < file_size ? file_size - static_cast<uint64_t>(offset) : 0;
 	Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf),
 	                         std::min<uint64_t>(nbytes, remaining));
-	uint32_t bytes_read = 0;
+	uint32_t       bytes_read = 0;
+	const bool     trace      = IoTrace::Enabled();
+	const uint64_t trace_t0   = trace ? IoTrace::NowNs() : 0;
 	file->f.Seek(offset);
 	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
+	if (trace) {
+		TraceFileRead(file, IoTrace::ReadPath::Pread, trace_t0, static_cast<uint64_t>(offset),
+		              nbytes, bytes_read, is_invalid, buf);
+	}
 	file->f.Seek(pos);
 
 	file->mutex.Unlock();
@@ -930,8 +1013,10 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 	if (!file->f.Seek(static_cast<uint64_t>(offset))) {
 		return KERNEL_ERROR_EIO;
 	}
-	auto    remaining  = static_cast<uint64_t>(offset) < file_size ? file_size - offset : 0;
-	int64_t bytes_read = 0;
+	auto           remaining = static_cast<uint64_t>(offset) < file_size ? file_size - offset : 0;
+	int64_t        bytes_read = 0;
+	const bool     trace      = IoTrace::Enabled();
+	const uint64_t trace_t0   = trace ? IoTrace::NowNs() : 0;
 	for (const auto& buffer: buffers) {
 		if (remaining == 0) {
 			break;
@@ -949,6 +1034,10 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 		if (bytes < count) {
 			break;
 		}
+	}
+	if (trace) {
+		TraceFileReadv(file, trace_t0, static_cast<uint64_t>(offset), total,
+		               static_cast<uint64_t>(bytes_read), buffers);
 	}
 	if (!file->f.Seek(position)) {
 		return KERNEL_ERROR_EIO;
