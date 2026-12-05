@@ -301,6 +301,9 @@ public:
 	int SubmitNeoInitialRgb10Frame(int handle, int index, int flip_mode, int64_t flip_arg,
 	                               uint64_t label, const NeoInitialRgb10Frame& source,
 	                               std::vector<uint8_t> rgba, uint64_t trace_frame_id);
+	std::optional<NeoBufferInfo> DescribeNeoBuffer(int handle, int index);
+	int SubmitNeoDirectFrame(int handle, int index, int flip_mode, int64_t flip_arg,
+	                         std::vector<uint8_t> rgba, uint64_t trace_frame_id);
 	NeoLabelStatus  CheckNeoLabel(uint64_t address, int index);
 	bool            NeoOverlapsRegisteredBuffer(uint64_t address, uint64_t size);
 
@@ -708,6 +711,20 @@ int VideoOutSubmitNeoInitialRgb10Frame(int handle, int index, int flip_mode, int
 	                                                std::move(rgba), trace_frame_id);
 }
 
+std::optional<NeoBufferInfo> VideoOutDescribeNeoBuffer(int handle, int index) {
+	return g_video_out_driver == nullptr ? std::nullopt
+	                                     : DriverState().DescribeNeoBuffer(handle, index);
+}
+
+int VideoOutSubmitNeoDirectFrame(int handle, int index, int flip_mode, int64_t flip_arg,
+                                 std::vector<uint8_t> rgba, uint64_t trace_frame_id) {
+	if (g_video_out_driver == nullptr) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+	return DriverState().SubmitNeoDirectFrame(handle, index, flip_mode, flip_arg, std::move(rgba),
+	                                          trace_frame_id);
+}
+
 NeoLabelStatus VideoOutCheckNeoLabel(uint64_t address, int index) {
 	return g_video_out_driver == nullptr ? NeoLabelStatus::Invalid
 	                                     : DriverState().CheckNeoLabel(address, index);
@@ -1028,6 +1045,51 @@ int VideoOutDriver::Impl::SubmitNeoInitialRgb10Frame(
 	}
 	return EnqueueNeoFrameLocked(cfg, handle, index, flip_arg, current->address, current->width, current->height,
 	                            std::move(rgba), trace_frame_id);
+}
+
+std::optional<NeoBufferInfo> VideoOutDriver::Impl::DescribeNeoBuffer(int handle, int index) {
+	if (NeoFramePortStatus(handle) != OK) {
+		return std::nullopt;
+	}
+	auto&             cfg = m_video_out_ctx[NeoMainHandle];
+	Common::LockGuard lock(cfg.mutex);
+	if (!cfg.opened || index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX ||
+	    !cfg.buffers[index].Occupied()) {
+		return std::nullopt;
+	}
+	const auto& buffer     = cfg.buffers[index];
+	const auto& attributes = cfg.groups[buffer.group_index].attribute;
+	return NeoBufferInfo {buffer.data_address,     buffer.data_size,      buffer.metadata_address,
+	                      buffer.metadata_size,    attributes.pixel_format, attributes.width,
+	                      attributes.height,       attributes.tiling_mode,
+	                      reinterpret_cast<uint64_t>(&cfg.labels[index])};
+}
+
+int VideoOutDriver::Impl::SubmitNeoDirectFrame(int handle, int index, int flip_mode,
+                                               int64_t flip_arg, std::vector<uint8_t> rgba,
+                                               uint64_t trace_frame_id) {
+	if (const int rc = NeoFramePortStatus(handle); rc != OK) {
+		return rc;
+	}
+	auto&             cfg = m_video_out_ctx[NeoMainHandle];
+	Common::LockGuard lock(cfg.mutex);
+	if (!cfg.opened) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+	if (flip_mode < VIDEO_OUT_FLIP_MODE_VSYNC || flip_mode > VIDEO_OUT_FLIP_MODE_VSYNC_MULTI ||
+	    cfg.master != nullptr || cfg.slave_count != 0) {
+		return VIDEO_OUT_ERROR_INVALID_FLIP_MODE;
+	}
+	if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX || !cfg.buffers[index].Occupied()) {
+		return VIDEO_OUT_ERROR_INVALID_INDEX;
+	}
+	const auto& target     = cfg.buffers[index];
+	const auto& attributes = cfg.groups[target.group_index].attribute;
+	if (rgba.size() != uint64_t {attributes.width} * attributes.height * 4u) {
+		return VIDEO_OUT_ERROR_INVALID_VALUE;
+	}
+	return EnqueueNeoFrameLocked(cfg, handle, index, flip_arg, target.data_address, attributes.width,
+	                            attributes.height, std::move(rgba), trace_frame_id);
 }
 
 NeoLabelStatus VideoOutDriver::Impl::CheckNeoLabel(uint64_t address, int index) {

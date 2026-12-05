@@ -88,6 +88,24 @@ struct NeoInitialRgb10Frame {
 [[nodiscard]] int VideoOutSubmitNeoInitialRgb10Frame(
     int handle, int index, int flip_mode, int64_t flip_arg, uint64_t label,
     const NeoInitialRgb10Frame& source, std::vector<uint8_t> rgba, uint64_t trace_frame_id);
+// A registered buffer of the Neo main port, as the guest described it.
+struct NeoBufferInfo {
+	uint64_t address;
+	uint64_t size;
+	uint64_t metadata_address;
+	uint64_t metadata_size;
+	uint64_t pixel_format;
+	uint32_t width;
+	uint32_t height;
+	uint32_t tiling_mode;
+	uint64_t label;
+};
+[[nodiscard]] std::optional<NeoBufferInfo> VideoOutDescribeNeoBuffer(int handle, int index);
+// Queue tightly packed RGBA8 rows for a registered buffer of any pixel format. The direct-drive
+// renderer converts the guest surface itself.
+[[nodiscard]] int VideoOutSubmitNeoDirectFrame(int handle, int index, int flip_mode,
+                                               int64_t flip_arg, std::vector<uint8_t> rgba,
+                                               uint64_t trace_frame_id = 0);
 enum class NeoLabelStatus { Invalid, Pending, Complete };
 // Poll for queued flips to the buffer named by an exact label on the main port.
 [[nodiscard]] NeoLabelStatus VideoOutCheckNeoLabel(uint64_t address, int index);

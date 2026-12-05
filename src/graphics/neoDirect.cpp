@@ -1,0 +1,1451 @@
+#include "graphics/neoDirect.h"
+
+#if KYTY_ENABLE_NEO_RENDERER
+#include <neo_renderer.h>
+#endif
+
+#if KYTY_ENABLE_NEO_RENDERER && defined(NEO_RENDERER_HAS_DIRECT)
+
+#include "common/emulatorConfig.h"
+#include "graphics/guest_gpu/neoGraphics.h"
+#include "graphics/guest_gpu/neoQueue.h"
+#include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/neoRenderer.h"
+#include "graphics/presentation/videoOut.h"
+#include "graphics/shader/shader.h"
+#include "kernel/memory.h"
+#include "libs/agc.h"
+#include "libs/errno.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fmt/format.h>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <span>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace Libs::Graphics::NeoDirectDrive {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+struct Target {
+	uint32_t info    = 0;
+	uint32_t attrib2 = 0;
+	uint32_t attrib3 = 0;
+	uint64_t frame   = 0;
+};
+
+struct Census {
+	uint64_t draws             = 0;
+	uint64_t indirect_draws    = 0;
+	uint64_t indexed_indirect  = 0;
+	uint64_t dispatches        = 0;
+	uint64_t indirect_dispatch = 0;
+	uint64_t skipped           = 0;
+	uint64_t releases          = 0;
+	uint64_t flushes           = 0;
+	uint64_t cpu_writes        = 0;
+	uint64_t submissions       = 0;
+	uint64_t ace               = 0;
+};
+
+// Used only on the engine queue's worker thread.
+struct State {
+	NeoDirect*                                                         direct = nullptr;
+	bool                                                               opened = false;
+	bool                                                               flush_each = false;
+	bool                                                               log_ops    = false;
+	bool                                                               pending    = false;
+	std::unordered_map<uint64_t, std::optional<GuestShaderProgram>>    programs;
+	std::map<uint64_t, Target>                                         targets;
+	std::optional<NeoQueue::WaitForFlip>                               flip;
+	// Guest interrupts whose release is recorded but not yet completed by the GPU.
+	std::vector<std::pair<uint32_t, uint32_t>>                         interrupts;
+	// Words written in command order that the GPU has not yet stored, by address.
+	std::unordered_map<uint64_t, uint32_t>                             overlay;
+	bool                                                               in_graphics = false;
+	std::unordered_set<std::string>                                    reported;
+	std::string                                                        error;
+	std::string                                                        last_op;
+	std::string                                                        dump_dir;
+	bool                                                               dump_targets = false;
+	uint64_t                                                           frames = 0;
+	Census                                                             census;
+	Census                                                             frame_census;
+	NeoDirectStats                                                     frame_stats {};
+	Clock::time_point                                                  frame_start = Clock::now();
+};
+
+State g;
+
+bool Verbose() {
+	return Config::NeoVerboseEnabled();
+}
+
+template <class... Args>
+void Log(fmt::format_string<Args...> format, Args&&... args) {
+	const auto line = fmt::format(format, std::forward<Args>(args)...);
+	std::fprintf(stderr, "Neo direct: %s\n", line.c_str());
+}
+
+void ReportOnce(const std::string& message) {
+	if (g.reported.size() < 4096 && g.reported.insert(message).second) {
+		Log("{}", message);
+	}
+}
+
+bool Driving() {
+	return g.direct != nullptr;
+}
+
+void EnsureOpen() {
+	if (g.opened) {
+		return;
+	}
+	g.opened     = true;
+	g.flush_each = std::getenv("KYTY_NEO_DIRECT_FLUSH_EACH") != nullptr;
+	g.log_ops    = std::getenv("KYTY_NEO_DIRECT_LOG") != nullptr;
+	if (const char* dir = std::getenv("KYTY_NEO_DIRECT_DUMP")) {
+		g.dump_dir = dir;
+	}
+	g.dump_targets = std::getenv("KYTY_NEO_DIRECT_DUMP_TARGETS") != nullptr;
+	if (GetMode() != Mode::Gpu) {
+		Log("dry run: guest GPU work is skipped and only counted");
+		return;
+	}
+	std::array<char, 512> error {};
+	const auto&           node = Config::GetNeoRenderNode();
+	g.direct = neo_direct_open(node.empty() ? "/dev/dri/renderD129" : node.c_str(), error.data(), error.size());
+	if (g.direct == nullptr) {
+		StopNeoGuest(fmt::format("direct drive could not open the Radeon: {}", error.data()));
+	}
+	neo_direct_set_memory_guard(
+	    g.direct, +[]() -> bool { return LibKernel::Memory::TryHoldGuestMappings(); },
+	    +[]() { LibKernel::Memory::ReleaseGuestMappings(); });
+	Log("driving the Radeon with guest memory at guest addresses");
+}
+
+// Completes all recorded GPU work, so that its results are in guest memory.
+void Flush(const char* why) {
+	if (!Driving() || !g.pending) {
+		return;
+	}
+	std::array<char, 512> error {};
+	if (neo_direct_flush(g.direct, error.data(), error.size()) != 0) {
+		StopNeoGuest(fmt::format("direct drive stopped at {}: {} (last operation: {})", why, error.data(),
+		                         g.last_op));
+	}
+	g.pending = false;
+	g.overlay.clear();
+	++g.census.flushes;
+	for (const auto& [event, context]: std::exchange(g.interrupts, {})) {
+		if (!AgcDriver::TriggerNeoGraphicsEop(event, context)) {
+			Log("the guest refused interrupt event {:#x} context {:#x}", event, context);
+		}
+	}
+}
+
+const GuestShaderProgram* Program(uint64_t address) {
+	const auto [entry, inserted] = g.programs.try_emplace(address);
+	if (inserted) {
+		entry->second = ShaderCopyGuestProgram(address, size_t {1} << 20u);
+	}
+	return entry->second ? &*entry->second : nullptr;
+}
+
+// The last value the guest wrote to each register of one bank.
+class Shadow {
+public:
+	explicit Shadow(size_t count): m_values(count), m_present(count) {}
+
+	void Set(uint32_t offset, uint32_t value) {
+		if (offset < m_values.size()) {
+			m_values[offset]  = value;
+			m_present[offset] = 1;
+		}
+	}
+	[[nodiscard]] std::optional<uint32_t> Get(uint32_t offset) const {
+		return offset < m_values.size() && m_present[offset] != 0 ? std::optional {m_values[offset]} : std::nullopt;
+	}
+	[[nodiscard]] uint32_t Or(uint32_t offset, uint32_t fallback = 0) const { return Get(offset).value_or(fallback); }
+	[[nodiscard]] size_t   Size() const { return m_values.size(); }
+	void Clear() { std::ranges::fill(m_present, uint8_t {0}); }
+
+private:
+	std::vector<uint32_t> m_values;
+	std::vector<uint8_t>  m_present;
+};
+
+struct BoundProgram {
+	uint64_t address = 0;
+	uint64_t hash    = 0;
+	uint32_t rsrc1   = 0;
+	bool     valid   = false;
+};
+
+// Register state of one guest queue. The graphics queue uses all of it; a compute queue only its
+// compute registers.
+struct QueueState {
+	Shadow                      context {Pm4::CX_NUM};
+	Shadow                      shader {Pm4::SH_NUM};
+	Shadow                      uconfig {Pm4::UC_NUM};
+	uint64_t                    compute_base = 0;
+	std::array<BoundProgram, 6> bound {};
+};
+
+QueueState                                             g_graphics;
+std::unordered_map<uint32_t, std::unique_ptr<QueueState>> g_compute;
+
+constexpr uint32_t BankContext = 0;
+constexpr uint32_t BankShader  = 1;
+constexpr uint32_t BankUconfig = 2;
+
+void Check(int32_t status, const std::array<char, 512>& error, std::string_view what) {
+	if (status != 0) {
+		StopNeoGuest(fmt::format("direct drive: {}: {} (last operation: {})", what, error.data(), g.last_op));
+	}
+}
+
+void NativeSet(uint32_t bank, uint32_t offset, std::span<const uint32_t> values) {
+	if (!Driving() || values.empty()) {
+		return;
+	}
+	std::array<char, 512> error {};
+	Check(neo_direct_set(g.direct, bank, offset, values.data(), values.size(), error.data(), error.size()), error,
+	      "register write");
+}
+
+void NativePacket(std::span<const uint32_t> words, uint32_t kind, uint32_t key = 0) {
+	if (!Driving()) {
+		return;
+	}
+	std::array<char, 512> error {};
+	Check(neo_direct_packet(g.direct, words.data(), words.size(), kind, key, error.data(), error.size()), error,
+	      "packet");
+}
+
+uint64_t ProgramAddress(const Shadow& shader, uint32_t low) {
+	const auto lo = shader.Get(low);
+	if (!lo) {
+		return 0;
+	}
+	return (uint64_t {*lo} << 8u) | (uint64_t {shader.Or(low + 1) & 0xffu} << 40u);
+}
+
+void TrackTargets(const Shadow& context) {
+	const auto mask = context.Or(Pm4::CB_TARGET_MASK);
+	for (uint32_t slot = 0; slot < 8; ++slot) {
+		if (((mask >> (slot * 4u)) & 0xfu) == 0) {
+			continue;
+		}
+		const auto base = context.Or(Pm4::CB_COLOR0_BASE + slot * 15u);
+		if (base == 0) {
+			continue;
+		}
+		const auto address = (uint64_t {base} << 8u) |
+		                     (uint64_t {context.Or(Pm4::CB_COLOR0_BASE_EXT + slot) & 0xffu} << 40u);
+		g.targets[address] = Target {context.Or(Pm4::CB_COLOR0_INFO + slot * 15u),
+		                             context.Or(Pm4::CB_COLOR0_ATTRIB2 + slot),
+		                             context.Or(Pm4::CB_COLOR0_ATTRIB3 + slot), g.frames};
+	}
+}
+
+constexpr std::array<uint32_t, 6> StageProgramRegisters {
+    Pm4::SPI_SHADER_PGM_LO_PS, Pm4::SPI_SHADER_PGM_LO_ES, Pm4::SPI_SHADER_PGM_LO_GS, 0x48u,
+    Pm4::SPI_SHADER_PGM_LO_HS, Pm4::SPI_SHADER_PGM_LO_LS,
+};
+
+// The register that sizes the program addressed at `low`: the merged geometry program is addressed
+// through the ES registers and sized by the GS ones.
+constexpr uint32_t Rsrc1Register(uint32_t low) {
+	return low == Pm4::SPI_SHADER_PGM_LO_ES ? Pm4::SPI_SHADER_PGM_LO_GS + 2u : low + 2u;
+}
+
+// Program addresses and their sizing registers are bound at each draw, where the re-encoded program
+// replaces the guest's.
+bool IsDeferredShaderRegister(uint32_t offset) {
+	for (const auto low: StageProgramRegisters) {
+		if (offset == low || offset == low + 1u || (offset == low + 2u && low != Pm4::SPI_SHADER_PGM_LO_ES)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool IsPassedShaderRegister(uint32_t offset) {
+	// Each stage's resource and user data registers, and the user data addresses that the GS and HS
+	// stages take ahead of them. The wave limit and CU mask registers stay this GPU's own.
+	if (offset == 0x82u || offset == 0x83u || offset == 0x102u || offset == 0x103u) {
+		return true;
+	}
+	for (const auto low: StageProgramRegisters) {
+		if (offset >= low && offset < low + 0x24u) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Points every stage this draw uses at its re-encoded program. Returns false when one does not
+// re-encode, so that the draw is left out.
+bool BindPrograms(QueueState& state) {
+	const auto& sh        = state.shader;
+	const auto  stages    = state.context.Or(Pm4::VGT_SHADER_STAGES_EN);
+	const bool  primgen   = (stages & (1u << 13u)) != 0;
+	const bool  hs        = (stages & (1u << 2u)) != 0;
+	const bool  gs_wave32 = (stages & (1u << 22u)) != 0;
+	const bool  hs_wave32 = (stages & (1u << 21u)) != 0;
+	const bool  vs_wave32 = (stages & (1u << 23u)) != 0;
+	const bool  ps_wave32 = (state.context.Or(Pm4::SPI_PS_IN_CONTROL) & (1u << 15u)) != 0;
+	const std::array<bool, 6> wave32 {ps_wave32, gs_wave32, gs_wave32, vs_wave32, hs_wave32, hs_wave32};
+	const std::array<bool, 6> used {true, true, true, !primgen, hs, hs};
+	for (size_t stage = 0; stage < StageProgramRegisters.size(); ++stage) {
+		if (!used[stage]) {
+			continue;
+		}
+		const auto low     = StageProgramRegisters[stage];
+		const auto address = ProgramAddress(sh, low);
+		if (address == 0) {
+			continue;
+		}
+		const auto  rsrc1   = sh.Or(Rsrc1Register(low));
+		const auto* program = Program(address);
+		const auto  hash    = program != nullptr ? program->hash : 0;
+		auto&       bound   = state.bound[stage];
+		if (g.log_ops || g.flush_each) {
+			g.last_op += fmt::format(" {:#x}:{:016x}", low, hash);
+		}
+		if (bound.valid && bound.address == address && bound.hash == hash && bound.rsrc1 == rsrc1) {
+			continue;
+		}
+		if (program == nullptr) {
+			ReportOnce(fmt::format("program at {:#x} (stage register {:#x}) is not a registered guest shader; "
+			                       "it runs as the guest encoded it",
+			                       address, low));
+			const std::array raw {static_cast<uint32_t>(address >> 8u), static_cast<uint32_t>(address >> 40u)};
+			NativeSet(BankShader, low, raw);
+			NativeSet(BankShader, Rsrc1Register(low), std::array {rsrc1});
+		} else if (Driving()) {
+			const NeoDirectProgram native {low, wave32[stage] ? 1u : 0u, address, program->hash,
+			                               program->words.data(), program->words.size()};
+			std::array<char, 512>  error {};
+			const auto status = neo_direct_bind(g.direct, &native, rsrc1, error.data(), error.size());
+			if (status == 2) {
+				ReportOnce(fmt::format("skipping draws with {}", error.data()));
+				bound.valid = false;
+				return false;
+			}
+			Check(status, error, "program binding");
+		}
+		bound = {address, hash, rsrc1, true};
+	}
+	return true;
+}
+
+// KYTY_NEO_DIRECT_STATE=<count>: writes the guest's whole register state at each of the first
+// draws that use a program pair not seen before, to compare with what this GPU needs.
+void DumpState(const QueueState& state, std::span<const uint32_t> packet) {
+	static const uint32_t limit = [] {
+		const char* text = std::getenv("KYTY_NEO_DIRECT_STATE");
+		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 0)) : 0u;
+	}();
+	static std::set<std::pair<uint64_t, uint64_t>> seen;
+	if (seen.size() >= limit || g.dump_dir.empty() ||
+	    !seen.emplace(state.bound[0].hash, state.bound[1].hash).second) {
+		return;
+	}
+	const auto path = fmt::format("{}/state-{:03}-{:016x}-{:016x}.txt", g.dump_dir, seen.size(), state.bound[0].hash,
+	                              state.bound[1].hash);
+	FILE*      file = std::fopen(path.c_str(), "w");
+	if (file == nullptr) {
+		return;
+	}
+	fmt::print(file, "frame {} packet", g.frames);
+	for (const auto word: packet) {
+		fmt::print(file, " {:#010x}", word);
+	}
+	fmt::print(file, "\n");
+	const std::array<std::pair<const char*, const Shadow*>, 3> banks {
+	    std::pair {"cx", &state.context}, std::pair {"sh", &state.shader}, std::pair {"uc", &state.uconfig}};
+	for (const auto& [name, bank]: banks) {
+		for (uint32_t offset = 0; offset < bank->Size(); ++offset) {
+			if (const auto value = bank->Get(offset)) {
+				fmt::print(file, "{} {:#05x} {:#010x}\n", name, offset, *value);
+			}
+		}
+	}
+	std::fclose(file);
+}
+
+void AfterLaunch() {
+	if (Driving()) {
+		g.pending = true;
+		if (g.flush_each) {
+			Flush("a single operation");
+		}
+	}
+}
+
+void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> counts, uint32_t initiator,
+                  uint64_t args) {
+	const auto address = (uint64_t {sh.Or(Pm4::COMPUTE_PGM_LO)} << 8u) |
+	                     (uint64_t {sh.Or(Pm4::COMPUTE_PGM_LO + 1u) & 0xffu} << 40u);
+	if (address == 0) {
+		++g.census.skipped;
+		ReportOnce("skipping a dispatch without a program address");
+		return;
+	}
+	const auto* program = Program(address);
+	if (program == nullptr) {
+		++g.census.skipped;
+		ReportOnce(fmt::format("skipping dispatch: program at {:#x} is not a registered guest shader", address));
+		return;
+	}
+	const auto rsrc1 = sh.Or(Pm4::COMPUTE_PGM_RSRC1);
+	const auto rsrc2 = sh.Or(Pm4::COMPUTE_PGM_RSRC1 + 1u);
+	const std::array<uint32_t, 3> threads {sh.Or(Pm4::COMPUTE_NUM_THREAD_X, 1), sh.Or(Pm4::COMPUTE_NUM_THREAD_X + 1u, 1),
+	                                       sh.Or(Pm4::COMPUTE_NUM_THREAD_X + 2u, 1)};
+	if (g.log_ops || g.flush_each) {
+		g.last_op = fmt::format(
+		    "dispatch {:016x} at {:#x} rsrc {:#x}/{:#x} threads {}x{}x{} {} {}x{}x{} initiator {:#x} args {:#x}",
+		    program->hash, address, rsrc1, rsrc2, threads[0], threads[1], threads[2],
+		    indirect ? "indirect" : "direct", counts[0], counts[1], counts[2], initiator, args);
+		if (g.log_ops) {
+			Log("{}", g.last_op);
+		}
+	}
+	if (!Driving()) {
+		return;
+	}
+	if (program->scratch_size_dwords != 0) {
+		ReportOnce(fmt::format("compute program {:016x} asks for {} scratch DWORDs, which are not provided",
+		                       program->hash, program->scratch_size_dwords));
+	}
+	std::array<NeoDirectReg, 16> user {};
+	size_t                       user_count = 0;
+	for (uint32_t slot = 0; slot < 16; ++slot) {
+		if (const auto value = sh.Get(Pm4::COMPUTE_USER_DATA_0 + slot)) {
+			user[user_count++] = {slot, *value};
+		}
+	}
+	// COMPUTE_START_X, _Y and _Z directly precede the thread counts.
+	const uint32_t    start = Pm4::COMPUTE_NUM_THREAD_X - 3u;
+	NeoDirectDispatch native {
+	    .program    = {Pm4::COMPUTE_PGM_LO, (initiator & (1u << 15u)) != 0 ? 1u : 0u, address, program->hash,
+	                   program->words.data(), program->words.size()},
+	    .rsrc1      = rsrc1,
+	    .rsrc2      = rsrc2,
+	    .threads    = {threads[0], threads[1], threads[2]},
+	    .start      = {sh.Or(start), sh.Or(start + 1u), sh.Or(start + 2u)},
+	    .user       = user.data(),
+	    .user_count = user_count,
+	    .launch     = indirect ? 1u : 0u,
+	    .counts     = {counts[0], counts[1], counts[2]},
+	    .initiator  = initiator,
+	    .args_va    = args,
+	};
+	std::array<char, 512> error {};
+	const auto status = neo_direct_dispatch(g.direct, &native, error.data(), error.size());
+	if (status == 2) {
+		++g.census.skipped;
+		ReportOnce(fmt::format("skipping dispatches with {}", error.data()));
+		return;
+	}
+	Check(status, error, "dispatch");
+	AfterLaunch();
+}
+
+void WritePpm(const std::string& path, const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t step) {
+	std::FILE* file = std::fopen(path.c_str(), "wb");
+	if (file == nullptr) {
+		return;
+	}
+	const auto out_width  = width / step;
+	const auto out_height = height / step;
+	std::fprintf(file, "P6\n%u %u\n255\n", out_width, out_height);
+	std::vector<uint8_t> row(size_t {out_width} * 3u);
+	for (uint32_t y = 0; y < out_height; ++y) {
+		const auto* source = rgba + size_t {y} * step * width * 4u;
+		for (uint32_t x = 0; x < out_width; ++x) {
+			std::memcpy(&row[size_t {x} * 3u], source + size_t {x} * step * 4u, 3);
+		}
+		std::fwrite(row.data(), 1, row.size(), file);
+	}
+	std::fclose(file);
+}
+
+float DecodeSmallFloat(uint32_t bits, uint32_t mantissa_bits) {
+	const auto exponent = bits >> mantissa_bits;
+	const auto mantissa = bits & ((1u << mantissa_bits) - 1u);
+	const auto scale    = static_cast<float>(1u << mantissa_bits);
+	if (exponent == 0) {
+		return std::ldexp(static_cast<float>(mantissa) / scale, -14);
+	}
+	if (exponent == 31) {
+		return 65504.0f;
+	}
+	return std::ldexp(1.0f + static_cast<float>(mantissa) / scale, static_cast<int>(exponent) - 15);
+}
+
+uint8_t ToneByte(float value) {
+	// Reinhard and a 2.2 gamma: enough to look at a linear HDR target.
+	value = std::max(value, 0.0f);
+	value = value / (1.0f + value);
+	return static_cast<uint8_t>(std::lround(std::pow(value, 1.0f / 2.2f) * 255.0f));
+}
+
+// CB_COLOR_INFO FORMAT numbers of the 32-bit formats.
+constexpr uint32_t Color32Float   = 0x08;
+constexpr uint32_t Color2_10_10_10 = 0x09;
+constexpr uint32_t Color8_8_8_8   = 0x0a;
+constexpr uint32_t Color10_11_11  = 0x06;
+constexpr uint32_t Color16_16     = 0x05;
+
+bool Is32BitFormat(uint32_t format) {
+	return format == Color32Float || format == Color2_10_10_10 || format == Color8_8_8_8 ||
+	       format == Color10_11_11 || format == Color16_16;
+}
+
+void ConvertRows(const std::vector<uint32_t>& raw, uint32_t format, uint32_t swap, std::vector<uint8_t>& rgba) {
+	rgba.resize(raw.size() * 4u);
+	for (size_t i = 0; i < raw.size(); ++i) {
+		const auto value = raw[i];
+		uint8_t    r     = 0;
+		uint8_t    gr    = 0;
+		uint8_t    b     = 0;
+		switch (format) {
+			case Color2_10_10_10:
+				r  = static_cast<uint8_t>((value & 0x3ffu) >> 2u);
+				gr = static_cast<uint8_t>(((value >> 10u) & 0x3ffu) >> 2u);
+				b  = static_cast<uint8_t>(((value >> 20u) & 0x3ffu) >> 2u);
+				break;
+			case Color10_11_11:
+				r  = ToneByte(DecodeSmallFloat(value & 0x7ffu, 6));
+				gr = ToneByte(DecodeSmallFloat((value >> 11u) & 0x7ffu, 6));
+				b  = ToneByte(DecodeSmallFloat(value >> 22u, 5));
+				break;
+			case Color32Float: {
+				float depth;
+				std::memcpy(&depth, &value, sizeof(depth));
+				r = gr = b = static_cast<uint8_t>(std::clamp(depth, 0.0f, 1.0f) * 255.0f);
+				break;
+			}
+			case Color16_16:
+				r  = static_cast<uint8_t>((value & 0xffffu) >> 8u);
+				gr = static_cast<uint8_t>(value >> 24u);
+				break;
+			default:
+				r  = static_cast<uint8_t>(value);
+				gr = static_cast<uint8_t>(value >> 8u);
+				b  = static_cast<uint8_t>(value >> 16u);
+				break;
+		}
+		if (swap == 1u) {
+			std::swap(r, b);
+		}
+		rgba[i * 4u]      = r;
+		rgba[i * 4u + 1u] = gr;
+		rgba[i * 4u + 2u] = b;
+		rgba[i * 4u + 3u] = 0xffu;
+	}
+}
+
+bool ReadSurface(uint64_t address, uint32_t width, uint32_t height, uint32_t sw_mode, std::vector<uint32_t>& raw) {
+	raw.assign(size_t {width} * height, 0);
+	std::array<char, 512> error {};
+	if (neo_direct_read_surface(g.direct, address, width, height, sw_mode, raw.data(), error.data(), error.size()) !=
+	    0) {
+		g.error = fmt::format("reading the surface at {:#x}: {}", address, error.data());
+		return false;
+	}
+	g.pending = false;
+	++g.census.flushes;
+	return true;
+}
+
+void DumpTargets() {
+	uint32_t written = 0;
+	for (const auto& [address, target]: g.targets) {
+		if (target.frame + 1 < g.frames) {
+			continue;
+		}
+		const auto format = (target.info >> 2u) & 0x1fu;
+		const auto width  = ((target.attrib2 >> 14u) & 0x3fffu) + 1u;
+		const auto height = (target.attrib2 & 0x3fffu) + 1u;
+		const auto mode   = (target.attrib3 >> 14u) & 0x1fu;
+		if (!Is32BitFormat(format) || width < 64 || height < 64 || written >= 24) {
+			if (Verbose()) {
+				Log("target {:#x}: {}x{} format {:#x} mode {:#x} info {:#x} (not dumped)", address, width, height,
+				    format, mode, target.info);
+			}
+			continue;
+		}
+		std::vector<uint32_t> raw;
+		if (!ReadSurface(address, width, height, mode, raw)) {
+			Log("{}", g.error);
+			g.error.clear();
+			return;
+		}
+		std::vector<uint8_t> rgba;
+		ConvertRows(raw, format, (target.info >> 11u) & 3u, rgba);
+		const auto nonzero = std::ranges::count_if(raw, [](uint32_t value) { return value != 0; });
+		const auto path    = fmt::format("{}/target-{:05}-{:x}-{}x{}-f{:x}-m{:x}.ppm", g.dump_dir, g.frames, address,
+		                                 width, height, format, mode);
+		WritePpm(path, rgba.data(), width, height, 2);
+		Log("target {:#x}: {}x{} format {:#x} mode {:#x}, {} of {} elements nonzero -> {}", address, width, height,
+		    format, mode, nonzero, raw.size(), path);
+		++written;
+	}
+}
+
+bool DoFlip(const NeoQueue::Flip& flip) {
+	Flush("a flip");
+	const auto info = VideoOut::VideoOutDescribeNeoBuffer(flip.handle, flip.index);
+	if (!info) {
+		g.error = fmt::format("flip names VideoOut handle {} buffer {}, which is not registered", flip.handle,
+		                      flip.index);
+		return false;
+	}
+	++g.frames;
+	std::vector<uint8_t> rgba(size_t {info->width} * info->height * 4u);
+	uint64_t             nonzero = 0;
+	std::string          source  = "dry run";
+	if (Driving()) {
+		if (!g.dump_dir.empty() && g.dump_targets) {
+			DumpTargets();
+		}
+		const auto target = g.targets.find(info->address);
+		uint32_t   mode   = info->tiling_mode == 0 ? 0x1bu : 0u;
+		uint32_t   format = Color2_10_10_10;
+		uint32_t   swap   = 0;
+		if (target != g.targets.end()) {
+			mode   = (target->second.attrib3 >> 14u) & 0x1fu;
+			format = (target->second.info >> 2u) & 0x1fu;
+			swap   = (target->second.info >> 11u) & 3u;
+			source = fmt::format("drawn target, format {:#x}, mode {:#x}, last drawn in frame {}", format, mode,
+			                     target->second.frame);
+		} else {
+			source = fmt::format("no draw named it as a target; assuming format {:#x}, mode {:#x}", format, mode);
+		}
+		std::vector<uint32_t> raw;
+		if (!ReadSurface(info->address, info->width, info->height, mode, raw)) {
+			return false;
+		}
+		nonzero = static_cast<uint64_t>(std::ranges::count_if(raw, [](uint32_t value) { return value != 0; }));
+		ConvertRows(raw, Is32BitFormat(format) ? format : Color8_8_8_8, swap, rgba);
+		if (nonzero == 0 && Verbose()) {
+			// Tells a target nothing was drawn into from one that was read back wrongly.
+			std::vector<uint32_t> memory(size_t {info->width} * info->height);
+			if (LibKernel::Memory::TryCopyGuestMemory(info->address, memory.data(), memory.size() * sizeof(uint32_t))) {
+				source += fmt::format("; {} nonzero words in its memory",
+				                      std::ranges::count_if(memory, [](uint32_t value) { return value != 0; }));
+			} else {
+				source += "; its memory is not readable";
+			}
+		}
+		if (!g.dump_dir.empty()) {
+			WritePpm(fmt::format("{}/flip-latest.ppm", g.dump_dir), rgba.data(), info->width, info->height, 2);
+			if (g.frames % 10u == 1u || nonzero != 0) {
+				WritePpm(fmt::format("{}/flip-{:05}.ppm", g.dump_dir, g.frames), rgba.data(), info->width,
+				         info->height, 4);
+			}
+		}
+	}
+	const auto status = VideoOut::VideoOutSubmitNeoDirectFrame(flip.handle, flip.index, flip.mode, flip.argument,
+	                                                           std::move(rgba));
+	if (status != OK) {
+		g.error = fmt::format("VideoOut rejected the frame ({:#010x})", static_cast<uint32_t>(status));
+		return false;
+	}
+	g.flip = NeoQueue::WaitForFlip {flip.label, flip.index};
+
+	NeoDirectStats stats {};
+	if (Driving()) {
+		neo_direct_stats(g.direct, &stats);
+	}
+	const auto now  = Clock::now();
+	const auto& c   = g.census;
+	const auto& p   = g.frame_census;
+	Log("frame {}: buffer {:#x} {}x{} ({}); {} of {} pixels nonzero; {} draws, {} indirect, {} indexed indirect, "
+	    "{} dispatches, {} indirect dispatches, {} skipped, {} flushes, {} releases, {} CPU writes, "
+	    "{} submissions, {} ACE; GPU {:.1f} ms in {} submits, {} programs; {:.1f} ms since the last frame",
+	    g.frames, info->address, info->width, info->height, source, nonzero, uint64_t {info->width} * info->height,
+	    c.draws - p.draws, c.indirect_draws - p.indirect_draws, c.indexed_indirect - p.indexed_indirect,
+	    c.dispatches - p.dispatches, c.indirect_dispatch - p.indirect_dispatch, c.skipped - p.skipped,
+	    c.flushes - p.flushes, c.releases - p.releases, c.cpu_writes - p.cpu_writes, c.submissions - p.submissions,
+	    c.ace - p.ace, static_cast<double>(stats.gpu_ns - g.frame_stats.gpu_ns) / 1e6,
+	    stats.submits - g.frame_stats.submits, stats.lowered,
+	    std::chrono::duration<double, std::milli>(now - g.frame_start).count());
+	g.frame_census = g.census;
+	g.frame_stats  = stats;
+	g.frame_start  = now;
+	return true;
+}
+
+// A value the guest CPU or a later packet reads. Writes that are recorded and not yet run are seen
+// in command order, as the command processor would see them.
+bool LoadOrdered(uint64_t address, uint32_t bytes, uint64_t& value) {
+	value = 0;
+	for (uint32_t offset = 0; offset < bytes; offset += sizeof(uint32_t)) {
+		uint32_t   word  = 0;
+		const auto found = g.overlay.find(address + offset);
+		if (found != g.overlay.end()) {
+			word = found->second;
+		} else if (!LibKernel::Memory::TryLoadGuestMemoryWord(address + offset, &word, sizeof(word))) {
+			return false;
+		}
+		value |= uint64_t {word} << (offset * 8u);
+	}
+	return true;
+}
+
+void Interrupt(uint32_t event, uint32_t context) {
+	if (Driving() && g.pending) {
+		g.interrupts.emplace_back(event, context);
+		return;
+	}
+	if (!AgcDriver::TriggerNeoGraphicsEop(event, context)) {
+		ReportOnce(fmt::format("the guest takes no interrupt for event {:#x} context {:#x}", event, context));
+	}
+}
+
+int DisplayIndex(uint32_t field) {
+	const auto value = static_cast<int>(field & 0x1fu);
+	return value >= 16 ? value - 32 : value;
+}
+
+uint64_t Address(uint32_t low, uint32_t high) {
+	return low | (uint64_t {high} << 32u);
+}
+
+// Executes one guest command stream packet by packet, in order, as the command processor would.
+class Interpreter {
+public:
+	enum class Outcome { Done, Blocked };
+
+	Interpreter(bool compute, uint32_t queue, uint64_t address, std::vector<uint32_t> commands)
+	    : m_compute(compute),
+	      m_describe(fmt::format("{} queue {:#x}, {} DWORDs at {:#x}", compute ? "compute" : "graphics", queue,
+	                             commands.size(), address)) {
+		if (compute) {
+			auto& state = g_compute[queue];
+			if (!state) {
+				state = std::make_unique<QueueState>();
+			}
+			m_state = state.get();
+		} else {
+			m_state = &g_graphics;
+		}
+		m_stack.push_back({address, std::move(commands), 0});
+	}
+
+	[[nodiscard]] const std::string& Describe() const { return m_describe; }
+
+	Outcome Step() {
+		for (;;) {
+			if (!ResolveWait()) {
+				return Outcome::Blocked;
+			}
+			if (m_stack.empty()) {
+				return Outcome::Done;
+			}
+			if (m_stack.back().offset >= m_stack.back().words.size()) {
+				m_stack.pop_back();
+				continue;
+			}
+			Execute();
+		}
+	}
+
+	[[nodiscard]] std::string DescribeWait() const {
+		if (const auto* wait = std::get_if<MemoryWait>(&m_wait)) {
+			uint64_t value = 0;
+			(void)LoadOrdered(wait->address, wait->bytes, value);
+			return fmt::format("{:#x} & {:#x} (function {}) {:#x}, now {:#x}", wait->address, wait->mask,
+			                   wait->function, wait->reference, value);
+		}
+		if (const auto* wait = std::get_if<FlipWait>(&m_wait)) {
+			return fmt::format("the flip of buffer {} (label {:#x})", wait->index, wait->label);
+		}
+		if (const auto* wait = std::get_if<RewindWait>(&m_wait)) {
+			return fmt::format("the REWIND control word at {:#x}", wait->control);
+		}
+		return "nothing";
+	}
+
+private:
+	struct Frame {
+		uint64_t              base;
+		std::vector<uint32_t> words;
+		size_t                offset;
+	};
+	struct MemoryWait {
+		uint64_t address;
+		uint64_t reference;
+		uint64_t mask;
+		uint32_t bytes;
+		uint32_t function;
+	};
+	struct FlipWait {
+		uint64_t label;
+		int      index;
+	};
+	struct RewindWait {
+		uint64_t control;
+	};
+
+	static bool Compare(uint32_t function, uint64_t value, uint64_t reference) {
+		switch (function) {
+			case 1: return value < reference;
+			case 2: return value <= reference;
+			case 3: return value == reference;
+			case 4: return value != reference;
+			case 5: return value >= reference;
+			case 6: return value > reference;
+			default: return true;
+		}
+	}
+
+	bool ResolveWait() {
+		if (const auto* wait = std::get_if<MemoryWait>(&m_wait)) {
+			for (int attempt = 0; attempt < 2; ++attempt) {
+				uint64_t value = 0;
+				if (!LoadOrdered(wait->address, wait->bytes, value)) {
+					ReportOnce(fmt::format("{} waits on unmapped memory at {:#x}; the wait is skipped", m_describe,
+					                       wait->address));
+					break;
+				}
+				if (Compare(wait->function, value & wait->mask, wait->reference)) {
+					break;
+				}
+				if (attempt == 1 || !g.pending) {
+					return false;
+				}
+				// The awaited value may come from work that is recorded and not yet run.
+				Flush("a blocked wait");
+			}
+			m_wait = {};
+		} else if (const auto* flip = std::get_if<FlipWait>(&m_wait)) {
+			if (VideoOut::VideoOutCheckNeoLabel(flip->label, flip->index) == VideoOut::NeoLabelStatus::Pending) {
+				return false;
+			}
+			m_wait = {};
+		} else if (const auto* rewind = std::get_if<RewindWait>(&m_wait)) {
+			uint32_t control = 0;
+			if (!LibKernel::Memory::TryLoadGuestMemoryWord(rewind->control, &control, sizeof(control))) {
+				StopNeoGuest(fmt::format("{} lost the REWIND control word at {:#x}", m_describe, rewind->control));
+			}
+			if ((control & 0x80000000u) == 0) {
+				return false;
+			}
+			// The ready bit publishes what follows, so it is read afresh.
+			auto& frame = m_stack.back();
+			if (!LibKernel::Memory::TryCopyGuestMemory(frame.base, frame.words.data(),
+			                                           frame.words.size() * sizeof(uint32_t))) {
+				StopNeoGuest(fmt::format("{} lost its commands at {:#x} after a REWIND", m_describe, frame.base));
+			}
+			m_wait = {};
+		}
+		return true;
+	}
+
+	void Registers(uint32_t bank, uint32_t start, std::span<const uint32_t> values) {
+		auto& state = *m_state;
+		if (bank == BankContext) {
+			size_t run = 0;
+			for (size_t index = 0; index <= values.size(); ++index) {
+				const auto offset = start + static_cast<uint32_t>(index);
+				const bool pass   = index < values.size() && offset < Pm4::CX_NUM && offset != Pm4::CX_NOP;
+				if (pass) {
+					state.context.Set(offset, values[index]);
+					continue;
+				}
+				NativeSet(BankContext, start + static_cast<uint32_t>(run), values.subspan(run, index - run));
+				run = index + 1;
+			}
+			return;
+		}
+		if (bank == BankShader) {
+			size_t run = 0;
+			for (size_t index = 0; index <= values.size(); ++index) {
+				const auto offset = start + static_cast<uint32_t>(index);
+				bool       pass   = false;
+				if (index < values.size() && offset < Pm4::SH_NUM) {
+					state.shader.Set(offset, values[index]);
+					pass = IsPassedShaderRegister(offset) && !IsDeferredShaderRegister(offset);
+					if (!pass && offset < 0x200u && !IsDeferredShaderRegister(offset) && offset != Pm4::SH_NOP) {
+						ReportOnce(fmt::format("SH register {:#x} is this GPU's own and is not passed through",
+						                       offset));
+					}
+				}
+				if (pass) {
+					continue;
+				}
+				NativeSet(BankShader, start + static_cast<uint32_t>(run), values.subspan(run, index - run));
+				run = index + 1;
+			}
+			return;
+		}
+		for (size_t index = 0; index < values.size(); ++index) {
+			Uconfig(start + static_cast<uint32_t>(index), values[index]);
+		}
+	}
+
+	void Uconfig(uint32_t offset, uint32_t value) {
+		if (offset >= Pm4::UC_NUM || offset == Pm4::UC_NOP) {
+			return;
+		}
+		m_state->uconfig.Set(offset, value);
+		if (offset == Pm4::VGT_PRIMITIVE_TYPE || offset == Pm4::VGT_INDEX_TYPE) {
+			// The host takes these two only in their indexed form.
+			const uint32_t index = offset == Pm4::VGT_PRIMITIVE_TYPE ? 1u : 2u;
+			const std::array packet {KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG_INDEX, 0u), offset | (index << 28u), value};
+			NativePacket(packet, 2, (Pm4::IT_SET_UCONFIG_REG_INDEX << 16u) | offset);
+			return;
+		}
+		if (offset >= 0x240u && offset < 0x280u) {
+			NativeSet(BankUconfig, offset, std::array {value});
+			return;
+		}
+		ReportOnce(fmt::format("uconfig register {:#x} is not passed through", offset));
+	}
+
+	void RegisterTable(uint32_t bank, std::span<const uint32_t> body) {
+		if (body.size() != 4 || body[3] == 0 || body[3] > 0x3fffu) {
+			return;
+		}
+		const auto            address = Address(body[0] & ~3u, body[1]);
+		std::vector<uint32_t> words(size_t {body[3]} * 2u);
+		if (!LibKernel::Memory::TryCopyGuestMemory(address, words.data(), words.size() * sizeof(uint32_t))) {
+			ReportOnce(fmt::format("{} names an unreadable register table at {:#x}", m_describe, address));
+			return;
+		}
+		for (size_t index = 0; index < words.size(); index += 2) {
+			const auto encoded = words[index];
+			if (encoded == 0xffffffffu) {
+				continue;
+			}
+			Registers(bank, bank == BankShader ? encoded : encoded & ~0x70000000u, std::span(&words[index + 1], 1));
+		}
+	}
+
+	void Draw(std::span<const uint32_t> packet) {
+		auto& state = *m_state;
+		TrackTargets(state.context);
+		if (g.log_ops || g.flush_each) {
+			g.last_op = fmt::format("draw {:#010x} at {:#x}+{:#x} prim {:#x} stages {:#x}", packet[0],
+			                        m_stack.back().base, m_stack.back().offset,
+			                        state.uconfig.Or(Pm4::VGT_PRIMITIVE_TYPE),
+			                        state.context.Or(Pm4::VGT_SHADER_STAGES_EN));
+		}
+		const bool bound = BindPrograms(state);
+		DumpState(state, packet);
+		if (g.log_ops) {
+			Log("{}{}", g.last_op, bound ? "" : " (skipped)");
+		}
+		if (!bound) {
+			++g.census.skipped;
+			return;
+		}
+		NativePacket(packet, 1);
+		AfterLaunch();
+	}
+
+	void Release(std::span<const uint32_t> body) {
+		if (body.size() < 7) {
+			return;
+		}
+		++g.census.releases;
+		const auto selector  = (body[1] >> 24u) & 7u;
+		const auto data_code = body[1] >> 29u;
+		const auto address   = Address(body[2], body[3]);
+		// Everything earlier completes on the GPU before the label or the interrupt.
+		if (Driving() && g.pending) {
+			neo_direct_barrier(g.direct);
+		}
+		if (address != 0 && selector != 1u && selector != 4u) {
+			if (data_code == 1u) {
+				StoreWords(address, std::array {body[4]});
+			} else if (data_code == 2u) {
+				StoreWords(address, std::array {body[4], body[5]});
+			} else if (data_code == 3u) {
+				const auto clock = Sync::ReadReferenceClock();
+				StoreWords(address, std::array {static_cast<uint32_t>(clock), static_cast<uint32_t>(clock >> 32u)});
+			}
+		}
+		if (selector != 0u && selector != 3u) {
+			Interrupt(m_compute ? 0x20u : 0u, body[6]);
+		}
+	}
+
+	void StoreWords(uint64_t address, std::span<const uint32_t> words) {
+		if (Driving() && g.pending && (address & 3u) == 0) {
+			std::array<char, 512> error {};
+			Check(neo_direct_write(g.direct, address, words.data(), words.size(), error.data(), error.size()), error,
+			      "ordered write");
+			for (size_t index = 0; index < words.size(); ++index) {
+				g.overlay[address + index * sizeof(uint32_t)] = words[index];
+			}
+			return;
+		}
+		Flush("an unaligned write");
+		if (!LibKernel::Memory::TryCopyToGuestMemory(address, words.data(), words.size_bytes())) {
+			ReportOnce(fmt::format("{} writes to unmapped memory at {:#x}", m_describe, address));
+		}
+	}
+
+	void Copy(uint64_t source, uint64_t target, uint64_t bytes) {
+		++g.census.cpu_writes;
+		if (Driving() && g.pending) {
+			std::array<char, 512> error {};
+			Check(neo_direct_copy(g.direct, source, target, bytes, error.data(), error.size()), error, "ordered copy");
+			return;
+		}
+		std::vector<uint8_t> data(bytes);
+		if (!LibKernel::Memory::TryCopyGuestMemory(source, data.data(), data.size()) ||
+		    !LibKernel::Memory::TryCopyToGuestMemory(target, data.data(), data.size())) {
+			ReportOnce(fmt::format("{} copies {} bytes from {:#x} to {:#x} outside mapped memory", m_describe, bytes,
+			                       source, target));
+		}
+	}
+
+	// A tag written to SQ_THREAD_TRACE_USERDATA_2. Returns the DWORDs its block occupies.
+	size_t Tagged(std::span<const uint32_t> words, size_t size) {
+		const auto tag = words[2];
+		if (m_compute) {
+			return size;
+		}
+		switch (tag & 0xff000000u) {
+			case Pm4::USERDATA_TAG_FLIP: {
+				if (words.size() < Pm4::FLIP_PACKET_DW) {
+					break;
+				}
+				const NeoQueue::Flip flip {
+				    {},
+				    static_cast<int>(words[17]),
+				    static_cast<int>(words[3]),
+				    DisplayIndex(words[2] >> 3u),
+				    static_cast<int>((words[2] >> 8u) & 0xfu),
+				    static_cast<int64_t>(Address(words[8], words[9])),
+				    Address(words[13], words[14]),
+				};
+				if (flip.index >= 0) {
+					if (!DoFlip(flip)) {
+						StopNeoGuest(fmt::format("{}: {}", m_describe, g.error));
+					}
+				} else {
+					ReportOnce(fmt::format("{} flips to blank buffer index {}", m_describe, flip.index));
+				}
+				return Pm4::FLIP_PACKET_DW;
+			}
+			case Pm4::USERDATA_TAG_WAIT_FLIP_DONE: {
+				if (words.size() < Pm4::WAIT_FLIP_DONE_PACKET_DW) {
+					break;
+				}
+				const auto index = DisplayIndex(words[2]);
+				if (index >= 0) {
+					m_wait = FlipWait {Address(words[5], words[6]), index};
+				}
+				return Pm4::WAIT_FLIP_DONE_PACKET_DW;
+			}
+			case Pm4::USERDATA_TAG_RESET_QUEUE:
+				// The companion packets that follow restore the instance count, index state and bases.
+				m_state->context.Clear();
+				m_state->shader.Clear();
+				m_state->uconfig.Clear();
+				m_state->compute_base = 0;
+				m_state->bound        = {};
+				if (Driving()) {
+					neo_direct_reset_state(g.direct);
+				}
+				break;
+			default: break;
+		}
+		return size;
+	}
+
+	void Execute() {
+		const auto base   = m_stack.back().base;
+		const auto start  = m_stack.back().offset;
+		const auto words  = std::span<const uint32_t>(m_stack.back().words).subspan(start);
+		const auto header = words[0];
+		if (header == 0x80000000u) {
+			++m_stack.back().offset;
+			return;
+		}
+		const size_t size = (header >> 30u) == 3u ? Pm4::PacketSizeDw(header) : 0;
+		if (size == 0 || size > words.size()) {
+			ReportOnce(fmt::format("{}: {:#010x} at {:#x}+{:#x} is not a complete type 3 packet; the rest of this "
+			                       "buffer is dropped",
+			                       m_describe, header, base, start));
+			m_stack.pop_back();
+			return;
+		}
+		const auto body    = words.subspan(1, size - 1);
+		const auto opcode  = (header >> 8u) & 0xffu;
+		const auto flags   = header & 0xffu;
+		size_t     advance = size;
+		switch (opcode) {
+			case Pm4::IT_NOP:
+			case Pm4::IT_CONTEXT_CONTROL:
+			case Pm4::IT_CLEAR_STATE: break;
+			case Pm4::IT_SET_CONTEXT_REG:
+				if (body.size() >= 2) {
+					Registers(BankContext, body[0] & 0xffffu, body.subspan(1));
+				}
+				break;
+			case Pm4::IT_SET_SH_REG:
+			case 0x9b: // SET_SH_REG_INDEX
+				if (body.size() >= 2) {
+					Registers(BankShader, body[0] & 0xffffu, body.subspan(1));
+				}
+				break;
+			case Pm4::IT_SET_UCONFIG_REG:
+			case Pm4::IT_SET_UCONFIG_REG_INDEX:
+				if (body.size() >= 2 && body[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2 &&
+				    opcode == Pm4::IT_SET_UCONFIG_REG) {
+					advance = Tagged(words, size);
+				} else if (body.size() >= 2) {
+					Registers(BankUconfig, body[0] & 0xffffu, body.subspan(1));
+				}
+				break;
+			case Pm4::IT_SET_CONTEXT_REG_INDIRECT: RegisterTable(BankContext, body); break;
+			case Pm4::IT_SET_SH_REG_INDIRECT: RegisterTable(BankShader, body); break;
+			case Pm4::IT_SET_UCONFIG_REG_INDIRECT: RegisterTable(BankUconfig, body); break;
+			case Pm4::IT_NUM_INSTANCES:
+			case Pm4::IT_INDEX_BASE:
+			case Pm4::IT_INDEX_BUFFER_SIZE:
+			case Pm4::IT_INDEX_TYPE: NativePacket(words.first(size), 2, opcode << 16u); break;
+			case Pm4::IT_SET_BASE:
+				if (body.size() == 3) {
+					if ((flags & 2u) != 0 || m_compute) {
+						m_state->compute_base = Address(body[1], body[2]);
+					} else {
+						NativePacket(words.first(size), 2, (opcode << 16u) | (body[0] & 0xfu));
+					}
+				}
+				break;
+			case Pm4::IT_DRAW_INDIRECT:
+			case Pm4::IT_DRAW_INDEX_INDIRECT:
+			case Pm4::IT_DRAW_INDEX_2:
+			case Pm4::IT_DRAW_INDIRECT_MULTI:
+			case Pm4::IT_DRAW_INDEX_AUTO:
+			case Pm4::IT_DRAW_INDEX_OFFSET_2:
+			case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI:
+			case Pm4::IT_DRAW_INDEX_MULTI_INST:
+				if (opcode == Pm4::IT_DRAW_INDIRECT || opcode == Pm4::IT_DRAW_INDIRECT_MULTI) {
+					++g.census.indirect_draws;
+				} else if (opcode == Pm4::IT_DRAW_INDEX_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI) {
+					++g.census.indexed_indirect;
+				} else {
+					++g.census.draws;
+				}
+				Draw(words.first(size));
+				break;
+			case Pm4::IT_DISPATCH_DIRECT:
+				if (body.size() == 4) {
+					++g.census.dispatches;
+					EmitDispatch(m_state->shader, false, {body[0], body[1], body[2]}, body[3], 0);
+				}
+				break;
+			case Pm4::IT_DISPATCH_INDIRECT:
+				++g.census.indirect_dispatch;
+				if (body.size() == 3) {
+					EmitDispatch(m_state->shader, true, {0, 0, 0}, body[2], Address(body[0], body[1]));
+				} else if (body.size() == 2) {
+					EmitDispatch(m_state->shader, true, {0, 0, 0}, body[1], m_state->compute_base + body[0]);
+				}
+				break;
+			case Pm4::IT_EVENT_WRITE:
+			case Pm4::IT_ACQUIRE_MEM:
+			case Pm4::IT_PFP_SYNC_ME:
+			case Pm4::IT_SURFACE_SYNC:
+				if (Driving() && g.pending) {
+					neo_direct_barrier(g.direct);
+				}
+				break;
+			case Pm4::IT_RELEASE_MEM: Release(body); break;
+			case Pm4::IT_WAIT_REG_MEM:
+				if (body.size() == 6 && (body[0] & 0x10u) != 0) {
+					m_wait = MemoryWait {Address(body[1], body[2]), body[3], body[4], sizeof(uint32_t), body[0] & 7u};
+				}
+				break;
+			case Pm4::IT_WAIT_REG_MEM_64:
+				if (body.size() == 8 && (body[0] & 0x10u) != 0) {
+					m_wait = MemoryWait {Address(body[1], body[2]), Address(body[3], body[4]),
+					                     Address(body[5], body[6]), sizeof(uint64_t), body[0] & 7u};
+				}
+				break;
+			case Pm4::IT_COPY_DATA:
+				if (body.size() == 5) {
+					const auto source = body[0] & 0xfu;
+					const auto target = (body[0] >> 8u) & 0xfu;
+					const bool wide   = (body[0] & (1u << 16u)) != 0;
+					const auto to     = Address(body[3], body[4]);
+					if (target != 1u && target != 2u && target != 5u) {
+						ReportOnce(fmt::format("COPY_DATA {:#010x} does not write memory and is skipped", body[0]));
+					} else if (source == 9u) {
+						const auto clock = Sync::ReadReferenceClock();
+						++g.census.releases;
+						StoreWords(to, std::array {static_cast<uint32_t>(clock), static_cast<uint32_t>(clock >> 32u)});
+					} else if (source == 5u) {
+						StoreWords(to, wide ? std::span<const uint32_t>(body.subspan(1, 2)) : body.subspan(1, 1));
+					} else if (source == 1u || source == 2u) {
+						Copy(Address(body[1], body[2]), to, wide ? 8 : 4);
+					} else {
+						ReportOnce(fmt::format("COPY_DATA {:#010x} has an unknown source and is skipped", body[0]));
+					}
+				}
+				break;
+			case Pm4::IT_WRITE_DATA:
+				if (body.size() >= 4) {
+					const auto target = (body[0] >> 8u) & 0xfu;
+					if (target == 1u || target == 2u || target == 5u) {
+						++g.census.cpu_writes;
+						StoreWords(Address(body[1], body[2]), body.subspan(3));
+					}
+				}
+				break;
+			case Pm4::IT_DMA_DATA:
+				if (body.size() == 6) {
+					const auto source = (body[0] >> 29u) & 3u;
+					const auto target = (body[0] >> 20u) & 3u;
+					const auto bytes  = body[5] & 0x03ffffffu;
+					const auto to     = Address(body[3], body[4]);
+					if (bytes == 0 || (target != 0u && target != 3u)) {
+						break;
+					}
+					if (source == 0u || source == 3u) {
+						Copy(Address(body[1], body[2]), to, bytes);
+					} else if (source == 2u && (bytes & 3u) == 0) {
+						++g.census.cpu_writes;
+						const std::vector<uint32_t> fill(bytes / sizeof(uint32_t), body[1]);
+						StoreWords(to, fill);
+					} else {
+						ReportOnce(fmt::format("DMA_DATA {:#010x} has an unknown source and is skipped", body[0]));
+					}
+				}
+				break;
+			case Pm4::IT_COND_EXEC:
+				if (body.size() == 4) {
+					uint64_t value = 0;
+					Flush("a conditional");
+					if (LoadOrdered(Address(body[0], body[1]), sizeof(uint32_t), value) && value == 0) {
+						advance += std::min<size_t>(body[3] & 0x3fffu, words.size() - size);
+					}
+				}
+				break;
+			case Pm4::IT_REWIND:
+				// The control word directly follows the header in guest memory.
+				m_wait = RewindWait {base + (start + 1u) * sizeof(uint32_t)};
+				break;
+			case Pm4::IT_INDIRECT_BUFFER: {
+				m_stack.back().offset += size;
+				if (body.size() != 3) {
+					return;
+				}
+				const auto count = body[2] & 0xfffffu;
+				if (count == 0) {
+					return;
+				}
+				const auto            target = Address(body[0] & ~3u, body[1]);
+				std::vector<uint32_t> called(count);
+				if (!LibKernel::Memory::TryCopyGuestMemory(target, called.data(), called.size() * sizeof(uint32_t))) {
+					ReportOnce(fmt::format("{} calls unreadable commands at {:#x}", m_describe, target));
+					return;
+				}
+				if ((body[2] & (1u << 20u)) != 0) {
+					// A chain replaces this buffer; only a call returns to it.
+					m_stack.pop_back();
+				} else if (m_stack.size() >= 16) {
+					ReportOnce(fmt::format("{} nests command buffers too deeply at {:#x}", m_describe, target));
+					return;
+				}
+				m_stack.push_back({target, std::move(called), 0});
+				return;
+			}
+			default:
+				ReportOnce(fmt::format("{} packet opcode {:#04x} (header {:#010x}) is not interpreted and is skipped",
+				                       m_compute ? "compute" : "graphics", opcode, header));
+				break;
+		}
+		m_stack.back().offset += advance;
+	}
+
+	bool                                                       m_compute;
+	std::string                                                m_describe;
+	QueueState*                                                m_state = nullptr;
+	std::vector<Frame>                                         m_stack;
+	std::variant<std::monostate, MemoryWait, FlipWait, RewindWait> m_wait;
+};
+
+class AceTask {
+public:
+	AceTask(uint32_t queue, uint64_t address, std::vector<uint32_t> commands)
+	    : m_queue(queue), m_address(address), m_commands(std::move(commands)) {}
+
+	bool Step(std::stop_token stop) {
+		if (stop.stop_requested()) {
+			return true;
+		}
+		EnsureOpen();
+		if (!m_interpreter) {
+			++g.census.ace;
+			g.programs.clear();
+			m_interpreter.emplace(true, m_queue, m_address, std::move(m_commands));
+			m_blocked_since = Clock::now();
+		}
+		if (m_interpreter->Step() == Interpreter::Outcome::Blocked) {
+			const auto waited = Clock::now() - m_blocked_since;
+			if (!m_noticed && waited > std::chrono::seconds(10)) {
+				m_noticed = true;
+				Log("{} has been blocked for 10 s on {}", m_interpreter->Describe(), m_interpreter->DescribeWait());
+			}
+			return false;
+		}
+		if (!g.in_graphics) {
+			// No graphics submission is running whose end would complete this work.
+			Flush("the end of a compute submission");
+		}
+		return true;
+	}
+
+private:
+	uint32_t                   m_queue;
+	uint64_t                   m_address;
+	std::vector<uint32_t>      m_commands;
+	std::optional<Interpreter> m_interpreter;
+	Clock::time_point          m_blocked_since {};
+	bool                       m_noticed = false;
+};
+
+} // namespace
+
+Mode GetMode() {
+	static const Mode mode = [] {
+		const char* value = std::getenv("KYTY_NEO_DIRECT");
+		if (value == nullptr || *value == '\0' || std::string_view(value) == "0") {
+			return Mode::Off;
+		}
+		return std::string_view(value) == "dry" ? Mode::Dry : Mode::Gpu;
+	}();
+	return mode;
+}
+
+void SubmitGraphics(std::stop_token stop, const QueuedGraphics& submitted, NeoEngineQueue& engine) {
+	EnsureOpen();
+	++g.census.submissions;
+	g.programs.clear();
+	std::vector<uint32_t> commands(submitted.dword_count);
+	if (!LibKernel::Memory::TryCopyGuestMemory(submitted.guest_address, commands.data(),
+	                                           commands.size() * sizeof(uint32_t))) {
+		StopNeoGuest(fmt::format("graphics queue {:#x}, {} DWORDs at {:#x} could not be read from committed guest "
+		                         "memory",
+		                         submitted.queue, submitted.dword_count, submitted.guest_address));
+	}
+	g.flip.reset();
+	g.in_graphics = true;
+	Interpreter interpreter(false, submitted.queue, submitted.guest_address, std::move(commands));
+	auto        blocked_since = Clock::now();
+	bool        blocked       = false;
+	bool        noticed       = false;
+	while (!stop.stop_requested()) {
+		if (interpreter.Step() == Interpreter::Outcome::Done) {
+			break;
+		}
+		const auto now = Clock::now();
+		if (!blocked) {
+			blocked       = true;
+			noticed       = false;
+			blocked_since = now;
+		}
+		if (!noticed && now - blocked_since > std::chrono::seconds(10)) {
+			noticed = true;
+			Log("{} has been blocked for 10 s on {}", interpreter.Describe(), interpreter.DescribeWait());
+		}
+		if (engine.PumpCompute(stop)) {
+			blocked = false;
+		} else {
+			std::this_thread::sleep_for(std::chrono::microseconds(200));
+		}
+	}
+	g.in_graphics = false;
+	if (stop.stop_requested()) {
+		return;
+	}
+	// Later CPU work may reuse the memory these commands name.
+	Flush("the end of a submission");
+	if (g.flip) {
+		const auto flip     = *g.flip;
+		const auto deadline = Clock::now() + std::chrono::seconds(10);
+		while (!stop.stop_requested()) {
+			const auto status = VideoOut::VideoOutCheckNeoLabel(flip.label, flip.index);
+			if (status == VideoOut::NeoLabelStatus::Complete) {
+				break;
+			}
+			if (status != VideoOut::NeoLabelStatus::Pending || Clock::now() >= deadline) {
+				Log("{} could not confirm the vblank handoff of buffer {}", interpreter.Describe(), flip.index);
+				break;
+			}
+			if (!engine.PumpCompute(stop)) {
+				std::this_thread::sleep_for(std::chrono::microseconds(200));
+			}
+		}
+	}
+}
+
+NeoEngineQueue::SubmitResult SubmitCompute(NeoEngineQueue& engine, uint32_t queue, uint64_t address,
+                                           std::vector<uint32_t> commands) {
+	auto task = std::make_shared<AceTask>(queue, address, std::move(commands));
+	return engine.SubmitCompute(
+	    [task = std::move(task)](std::stop_token stop, std::span<const NeoQueue::SnapshotRange>) {
+		    return task->Step(stop);
+	    });
+}
+
+void Shutdown() {
+	if (g.direct != nullptr) {
+		neo_direct_close(g.direct);
+		g.direct = nullptr;
+	}
+}
+
+} // namespace Libs::Graphics::NeoDirectDrive
+
+#else
+
+namespace Libs::Graphics::NeoDirectDrive {
+
+Mode GetMode() {
+	return Mode::Off;
+}
+
+void SubmitGraphics(std::stop_token, const QueuedGraphics&, NeoEngineQueue&) {}
+
+NeoEngineQueue::SubmitResult SubmitCompute(NeoEngineQueue&, uint32_t, uint64_t, std::vector<uint32_t>) {
+	return NeoEngineQueue::SubmitResult::Stopped;
+}
+
+void Shutdown() {}
+
+} // namespace Libs::Graphics::NeoDirectDrive
+
+#endif

@@ -823,6 +823,14 @@ static bool IsGuestMemoryAccessibleLocked(uint64_t vaddr, uint64_t size,
 	return true;
 }
 
+bool TryHoldGuestMappings() {
+	return g_memory_operation_mutex.try_lock();
+}
+
+void ReleaseGuestMappings() {
+	g_memory_operation_mutex.unlock();
+}
+
 bool TryCopyGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources != nullptr || data == nullptr) {
 		return false;

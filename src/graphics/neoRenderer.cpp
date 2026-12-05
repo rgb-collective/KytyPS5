@@ -28,6 +28,7 @@ namespace Libs::Graphics {
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/neoDirect.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderBindings.h"
@@ -26352,8 +26353,11 @@ void InitializeNeoGuestRenderer() {
 	if (!g_live_renderer) {
 		StopNeoGuest(fmt::format("could not initialize the native renderer: {}", error.data()));
 	}
-	g_live_queue = std::make_shared<NeoEngineQueue>(SubmitNeoGraphics);
-	std::fputs("Neo guest renderer initialized using native AMD commands\n", stderr);
+	const bool direct = NeoDirectDrive::GetMode() != NeoDirectDrive::Mode::Off;
+	g_live_queue = std::make_shared<NeoEngineQueue>(direct ? NeoDirectDrive::SubmitGraphics : SubmitNeoGraphics);
+	std::fputs(direct ? "Neo guest renderer initialized using direct-drive AMD commands\n"
+	                  : "Neo guest renderer initialized using native AMD commands\n",
+	           stderr);
 }
 
 void ShutdownNeoGuestRenderer() {
@@ -26365,6 +26369,7 @@ void ShutdownNeoGuestRenderer() {
 	if (queue) {
 		queue->Shutdown();
 	}
+	NeoDirectDrive::Shutdown();
 	// The worker may still use either the handle or the frames until it has joined.
 	g_live_frames.clear();
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY)
@@ -26443,6 +26448,17 @@ void SubmitNeoGuestCommands(NeoGuestEngine engine, uint32_t queue, const uint32_
 	if (!LibKernel::Memory::TryCopyGuestMemory(address, snapshot.data(),
 	                                           snapshot.size() * sizeof(uint32_t))) {
 		StopNeoGuest(fmt::format("{} could not be read from committed guest memory", describe));
+	}
+	if (NeoDirectDrive::GetMode() != NeoDirectDrive::Mode::Off) {
+		const auto outcome = worker ? NeoDirectDrive::SubmitCompute(*worker, queue, address, std::move(snapshot))
+		                            : NeoEngineQueue::SubmitResult::Stopped;
+		switch (outcome) {
+			case NeoEngineQueue::SubmitResult::Accepted: return;
+			case NeoEngineQueue::SubmitResult::Full:
+				StopNeoGuest(fmt::format("{} could not enter the native compute FIFO, which is full", describe));
+			case NeoEngineQueue::SubmitResult::Stopped:
+				StopNeoGuest(fmt::format("{} arrived while the native compute FIFO was closed", describe));
+		}
 	}
 	auto submission = std::make_shared<LiveAceSubmission>(queue, address, std::move(snapshot), describe);
 	const auto outcome = worker ? worker->SubmitCompute(

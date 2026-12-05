@@ -142,6 +142,11 @@ bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 // Copies a fully committed, host-readable guest range while its mappings are stable.
 // Only usable when the Vulkan page tracker is inactive.
+// Keeps guest mappings as they are until ReleaseGuestMappings, when it returns true. A caller that
+// hands guest memory to a device as a whole uses this, because a mapping that changes meanwhile
+// fails the handover. It does not wait: a memory operation may itself be waiting on the caller.
+[[nodiscard]] bool TryHoldGuestMappings();
+void               ReleaseGuestMappings();
 [[nodiscard]] bool TryCopyGuestMemory(uint64_t vaddr, void* data, uint64_t size);
 [[nodiscard]] bool TryCopyToGuestMemory(uint64_t vaddr, const void* data, uint64_t size);
 struct GuestMemoryWrite {
