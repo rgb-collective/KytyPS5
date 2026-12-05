@@ -76,7 +76,56 @@ using NeoRendererHandle = std::unique_ptr<NeoRenderer, decltype(&neo_renderer_cl
 using NeoError          = std::array<char, 512>;
 
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+struct IndexedWorldRaster {
+	NeoWorldMrt::CheckedRaster raster;
+	uint32_t index_count;
+};
+
+std::optional<IndexedWorldRaster> GetIndexedWorldRaster(const NeoGraphics::FirstDraw& draw) {
+	if (NeoWorldMrt::IsIndexedGs7756(draw)) {
+		return IndexedWorldRaster {NeoWorldMrt::CheckedRaster::IndexedGs7756, 6u};
+	}
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED_2897)
+	if (NeoWorldMrt::IsIndexedGs2897(draw)) {
+		return IndexedWorldRaster {NeoWorldMrt::CheckedRaster::IndexedGs2897, 48u};
+	}
+#endif
+	return std::nullopt;
+}
+#endif
+
+bool IsEnabledAceCompactGs9546(const NeoGraphics::FirstDraw& draw) {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_9546) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+	return NeoWorldMrt::HasAceCompactGs9546Raster(draw);
+#else
+	(void)draw;
+	return false;
+#endif
+}
+
+[[maybe_unused]] bool IsEnabledAceFold3GsA209(const NeoGraphics::FirstDraw& draw) {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_A209_FOLD3) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_A209) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+	return NeoWorldMrt::IsAceFold3GsA209(draw);
+#else
+	(void)draw;
+	return false;
+#endif
+}
+
 std::optional<NeoWorldMrt::Attachments> DecodeWorldAttachments(const NeoGraphics::FirstDraw& draw) {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_3E75)
+	if (NeoWorldMrt::HasGs3e75Raster(draw)) {
+		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::Gs3e75);
+	}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_16D7)
+	if (NeoWorldMrt::PaletteColorDiagnosticRaster(draw)) {
+		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::Gs16d7);
+	}
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && \
     defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 	if (NeoWorldMrt::IsIndirectC94d(draw)) {
@@ -99,14 +148,24 @@ std::optional<NeoWorldMrt::Attachments> DecodeWorldAttachments(const NeoGraphics
 	}
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_93F3) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
-	if (NeoWorldMrt::IsAceIndexedGs93f3(draw) || NeoWorldMrt::IsStandaloneGs93f3(draw)) {
+	if (NeoWorldMrt::IsAceIndexedGs93f3(draw) || NeoWorldMrt::IsStandaloneGs93f3(draw)
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
+	    || NeoWorldMrt::IsAceFoldedGs93f3(draw)
+#endif
+	    ) {
 		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::Gs93f3);
 	}
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && \
     defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 	if (NeoWorldMrt::IsAceIndexedGs74df(draw)) {
-		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::Gs74df);
+		auto raster = NeoWorldMrt::CheckedRaster::Gs74df;
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF_FOLD3)
+		if (NeoWorldMrt::HasGs74dfFold3Raster(draw)) {
+			raster = NeoWorldMrt::CheckedRaster::Gs74dfFold3;
+		}
+#endif
+		return NeoWorldMrt::Decode(draw, false, false, false, raster);
 	}
 #endif
 #if !defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_STANDALONE)
@@ -160,7 +219,7 @@ std::optional<NeoWorldMrt::Attachments> DecodeWorldAttachments(const NeoGraphics
 	}
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_A209)
-	if (NeoWorldMrt::IsAceIndexedGsA209(draw)) {
+	if (NeoWorldMrt::IsAceIndexedGsA209(draw) || IsEnabledAceFold3GsA209(draw)) {
 		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::GsA209);
 	}
 #endif
@@ -169,9 +228,32 @@ std::optional<NeoWorldMrt::Attachments> DecodeWorldAttachments(const NeoGraphics
 		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::Gs53ef);
 	}
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+	if (NeoWorldMrt::HasAceCompactGs5aafRaster(draw)) {
+		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::AceCompactGs5aaf);
+	}
+#endif
+	if (IsEnabledAceCompactGs9546(draw)) {
+		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::AceCompactGs9546);
+	}
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_E959)
+	if (NeoWorldMrt::HasGsE959Raster(draw)) {
+		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::GsE959);
+	}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_EAF9)
+	if (NeoWorldMrt::HasGsEaf9Raster(draw)) {
+		return NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::GsEaf9);
+	}
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5A3D)
 	if (NeoWorldMrt::IsIndirectLayered5a3d(draw)) {
 		return NeoWorldMrt::Decode(draw, true, false, false, NeoWorldMrt::CheckedRaster::Layered5A3d);
+	}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_E075)
+	if (NeoWorldMrt::IsIndirectE075(draw)) {
+		return NeoWorldMrt::Decode(draw, true, false, false, NeoWorldMrt::CheckedRaster::GsE075);
 	}
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_BB19)
@@ -334,6 +416,10 @@ struct PublishedVisibilityDrawCount {
 // Graphics and ACE are pumped by the same worker. This contains only values
 // whose native writes and following release packets both completed.
 std::vector<PublishedVisibilityDrawCount> g_world_visibility_counts;
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+std::vector<NeoVisibility::PublishedIndexedInstanceReceipt> g_visibility_indexed_receipts;
+uint64_t g_visibility_indexed_generation = 0;
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_175D)
 std::vector<PublishedVisibilityDrawCount> g_world_visibility_append_counts;
 #endif
@@ -364,6 +450,15 @@ struct PublishedVisibilityCompactList {
 };
 
 std::vector<PublishedVisibilityCompactList> g_world_visibility_compact_lists;
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF)
+struct PublishedVisibilityCompactEmpty {
+	uint64_t args_address;
+	uint64_t token_address;
+	NeoGuestBufferRange arena;
+};
+
+std::vector<PublishedVisibilityCompactEmpty> g_world_visibility_compact_empty;
+#endif
 uint64_t g_world_visibility_compact_generation = 0;
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 struct PublishedVisibilityTag {
@@ -372,12 +467,26 @@ struct PublishedVisibilityTag {
 	uint32_t value;
 };
 
+constexpr uint32_t VisibilityFold3Words = 3u;
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_93F3)
+constexpr uint32_t VisibilityFold8Words = 8u;
+constexpr uint32_t VisibilityFoldStorageWords = VisibilityFold8Words;
+#else
+constexpr uint32_t VisibilityFoldStorageWords = VisibilityFold3Words;
+#endif
+
 struct PublishedVisibilityFoldedCompactEntry {
 	PublishedVisibilityTag tag;
 	NeoGuestBufferRange arena;
 	NeoGuestBufferRange storage;
 	NeoGuestBufferRange entry;
-	uint32_t word;
+	uint32_t vertices;
+	std::array<uint32_t, VisibilityFoldStorageWords> words;
+	uint64_t generation;
+
+	std::span<const uint32_t> Words() const {
+		return std::span(words).first(entry.bytes / sizeof(uint32_t));
+	}
 };
 
 NeoGuestBufferRange g_world_visibility_arena {};
@@ -391,7 +500,8 @@ uint64_t g_world_visibility_generation = 0;
 const PublishedVisibilityFoldedCompactEntry* FindVisibilityFoldedCompact(uint64_t args_address) {
 	const auto found = std::ranges::find(g_world_visibility_folded_compact, args_address,
 	    [](const auto& entry) { return entry.tag.args_address; });
-	return found == g_world_visibility_folded_compact.end() ? nullptr : &*found;
+	return found == g_world_visibility_folded_compact.end() ||
+	               found->generation != g_world_visibility_compact_generation ? nullptr : &*found;
 }
 constexpr uint32_t WorldVisibilityInlineTag = 0xffffu;
 // Keep the same backing limit as the DD03 geometry planner.
@@ -401,6 +511,10 @@ bool IsWorldVisibilityGroupedDraw(uint32_t points, uint32_t tag) {
 	const auto items = tag >> 15u;
 	return (tag & 0x7fffu) == 0x7fffu && items >= 3u &&
 	       items <= WorldVisibilityMaxGroupedItems && points == (items + 1u) / 2u;
+}
+
+bool IsWorldVisibility907eInlineDraw(uint32_t points, uint32_t tag) {
+	return points == 1u && (tag == WorldVisibilityInlineTag || tag == 0x00017fffu);
 }
 
 bool WorldArenaContains(NeoGuestBufferRange range, uint64_t address, uint64_t bytes) {
@@ -753,6 +867,23 @@ bool IsFp16ReduceLaunch(const NeoQueue::DirectCompute& dispatch) {
 bool HasFp16ReduceProgram(const GuestShaderProgram& program) {
 	return program.type == Prospero::ShaderBinaryType::kCs && program.scratch_size_dwords == 0 &&
 	       program.hash == Fp16ReduceHash && program.words.size() == Fp16ReduceWords;
+}
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_RGB10_CLEAR)
+bool IsRgb10Clear(const NeoQueue::DirectCompute& dispatch) {
+	return dispatch.launch.counts == std::array {32u, 32u, 1u} && dispatch.launch.initiator == 0x41u &&
+	       dispatch.thread_registers == std::array<std::optional<uint32_t>, 3> {8u, 8u, 1u} &&
+	       dispatch.rsrc1 == 0x402c0041u && dispatch.rsrc2 == 0x98cu && dispatch.rsrc3 == 0u;
+}
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_STENCIL_MATERIAL) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT) && \
+    defined(NEO_RENDERER_HAS_GUEST_DEPTH_RECTANGLE)
+bool IsWorldMaterialResolve(const NeoQueue::DirectCompute& dispatch) {
+	return dispatch.launch.counts == std::array {320u, 180u, 1u} && dispatch.launch.initiator == 0x41u &&
+	       dispatch.thread_registers == std::array<std::optional<uint32_t>, 3> {8u, 8u, 1u} &&
+	       dispatch.rsrc1 == 0x402c0205u && dispatch.rsrc2 == 0x98au && dispatch.rsrc3 == 0u;
 }
 #endif
 
@@ -1780,6 +1911,47 @@ std::optional<VolumeDispatchKind> GetVolumeDispatchKind(const NeoQueue::DirectCo
 }
 #endif
 
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+enum class TileListInitializer { Setup, Clear };
+constexpr size_t TileListPitchUploadBytes = 0x230u;
+constexpr size_t TileListPitchOffset = 0x14u;
+constexpr size_t TileListPitchBytes = sizeof(uint32_t);
+constexpr std::array<size_t, 5> TileListSetupOutputBytes {0xacu, 0x2ecu, 0x28000u, 0xa0000u, 0x58u};
+constexpr std::array<size_t, 2> TileListClearOutputBytes {0x28000u, 0xa0000u};
+
+struct TileListInitializerSequence {
+	NeoQueue::DmaCopy upload;
+	std::array<NeoQueue::DirectCompute, 4> dispatches;
+	std::array<NeoQueue::SnapshotRange, 3> releases;
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP)
+	NeoPm4::PacketLocation completion;
+#endif
+};
+
+bool SameTileListUpload(const NeoQueue::DmaCopy& lhs, const NeoQueue::DmaCopy& rhs) {
+	return lhs.source == rhs.source && lhs.destination == rhs.destination && lhs.bytes == rhs.bytes;
+}
+
+// CS81DF's first two V#s contain sparse 12-byte argument stores at stride 32.
+// The sealed output prefixes end at the final store, but their holes are not written.
+template <typename Visit>
+void VisitTileListInitializerWrites(TileListInitializer kind, std::span<const NeoGuestBufferRange> outputs,
+                                    Visit visit) {
+	constexpr size_t ArgStride = 32u, ArgBytes = sizeof(uint32_t) * 3u;
+	for (size_t slot = 0; slot < outputs.size(); ++slot) {
+		const auto& range = outputs[slot];
+		if (kind == TileListInitializer::Setup && slot < 2u) {
+			for (size_t offset = 0; offset < range.bytes; offset += ArgStride) {
+				visit(slot, range.address + offset, offset, ArgBytes);
+			}
+		} else {
+			visit(slot, range.address, 0u, range.bytes);
+		}
+	}
+}
+#endif
+
 class LiveGraphicsSubmission {
 public:
 #if defined(NEO_RENDERER_HAS_GUEST_CULL) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
@@ -1812,8 +1984,814 @@ public:
 		}
 		return std::holds_alternative<NeoQueue::Barrier>(operation.value) ||
 		       std::holds_alternative<NeoQueue::Wait>(operation.value) ||
-		       std::holds_alternative<NeoQueue::Release>(operation.value);
+		       std::holds_alternative<NeoQueue::Release>(operation.value) ||
+		       std::holds_alternative<NeoQueue::WriteData>(operation.value);
 	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS)
+	static constexpr size_t AceBvhBoundsBytes = 24u;
+	static constexpr size_t AceBvhWorkBytes = 0x118u;
+	static constexpr uint32_t MaxAceBvhTriangles = 0x69c2u;
+
+	static NeoGuestBvhDispatchRequest MakeBvhDispatchRequest(const NeoQueue::DirectCompute& dispatch) {
+		const auto& groups = dispatch.launch.counts;
+		NeoGuestBvhDispatchRequest request {
+		    sizeof(NeoGuestBvhDispatchRequest),
+		    {groups[0], groups[1], groups[2]},
+		    {dispatch.thread_registers[0].value_or(0u), dispatch.thread_registers[1].value_or(0u),
+		     dispatch.thread_registers[2].value_or(0u)},
+		    dispatch.launch.initiator, dispatch.rsrc1.value_or(0u), dispatch.rsrc2.value_or(0u),
+		    dispatch.rsrc3.value_or(0u), {},
+		};
+		for (size_t i = 0; i < std::size(request.user_data); ++i) {
+			request.user_data[i] = dispatch.user_sgprs[i].value_or(0u);
+		}
+		return request;
+	}
+
+	void RememberAceBvhInitializer(const NeoQueue::WriteData& write,
+	                               [[maybe_unused]] std::span<const NeoQueue::OrderedOperation> prefix) {
+		constexpr std::array InitialBounds {0x7f800000u, 0x7f800000u, 0x7f800000u,
+		                                    0xff800000u, 0xff800000u, 0xff800000u};
+		if (write.control != 0x00100200u || write.Bytes() != AceBvhWorkBytes ||
+		    !std::ranges::equal(std::span(write.words).first<InitialBounds.size()>(), InitialBounds)) {
+			return;
+		}
+		const auto count = write.words[0x80u / sizeof(uint32_t)];
+		if (count != 0u && write.words[0x84u / sizeof(uint32_t)] == count) {
+			auto& work = m_ace_bvh_work[write.destination];
+			work = {.remaining_triangles = count, .next_write = m_earlier_writes.size()};
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+			work.total_triangles = count;
+			work.upload_write_end = work.next_write;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_SORT) && defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY)
+			work.upload = &write;
+			work.upload_prefix = prefix.last(std::min(prefix.size(), size_t {17u}));
+#endif
+			const auto high = write.words[0xacu / 4u];
+			if (high <= 0xffffu) {
+				work.morton_base = NeoPm4::DecodeAddress(write.words[0xa8u / 4u], high);
+			}
+#endif
+		}
+	}
+
+	const char* ReserveAceBvhBounds(uint64_t address, const NeoQueue::DirectCompute& dispatch) {
+		const auto triangles = dispatch.user_sgprs[14].value_or(0u);
+		const auto producer = m_ace_bvh_work.find(address);
+		if (producer == m_ace_bvh_work.end() || triangles == 0u || triangles > producer->second.remaining_triangles ||
+		    AliasesRawWrite(address, AceBvhBoundsBytes, producer->second.next_write) ||
+		    !LibKernel::Memory::CheckGuestMemoryRange(address, AceBvhBoundsBytes, false) ||
+		    !LibKernel::Memory::CheckGuestMemoryRange(address, AceBvhBoundsBytes, true)) {
+			return "native BVH bounds needs its ordered work record before accumulating bounds";
+		}
+		m_earlier_writes.push_back({address, AceBvhBoundsBytes});
+		producer->second.remaining_triangles -= triangles;
+		producer->second.next_write = m_earlier_writes.size();
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+		producer->second.bounds_slices.push_back(&dispatch);
+#endif
+		return nullptr;
+	}
+
+	bool DispatchAceBvhBounds(const NeoQueue::DirectCompute& dispatch, const GuestShaderProgram& program,
+	                          uint64_t output_address) {
+		const auto request = MakeBvhDispatchRequest(dispatch);
+		std::array<uint8_t, 6u * sizeof(uint32_t)> output {};
+		NeoError error {};
+		const auto reader = +[](void*, uint64_t address, uint8_t* data, size_t bytes) -> int32_t {
+			return ReadOrderedCullMemory(address, data, bytes);
+		};
+		const auto status = neo_renderer_execute_guest_bvh_bounds(
+		    g_live_renderer.get(), &request, program.words.data(), program.words.size(), reader, nullptr,
+		    output_address, output.data(), output.size(), error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native BVH bounds failed ({}): {}", status, error.data());
+			return false;
+		}
+		if (!LibKernel::Memory::TryCopyToGuestMemory(output_address, output.data(), output.size())) {
+			m_error = "completed native BVH bounds could not publish its six bounds";
+			return false;
+		}
+		LogNeoVerbose("Neo guest completed native BVH bounds for {} triangles at {:#x}\n",
+		              request.user_data[14], output_address);
+		return true;
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+	std::optional<size_t> ReserveAceBvhOutput(NeoGuestBufferRange output, size_t first_write = 0u) {
+		constexpr uint64_t AddressLimit = uint64_t {1} << 48u;
+		if (output.address >= AddressLimit || output.bytes > AddressLimit - output.address ||
+		    AliasesPlannedTarget(output.address, output.bytes) ||
+		    AliasesRawWrite(output.address, output.bytes, first_write) ||
+		    VideoOut::VideoOutNeoOverlapsRegisteredBuffer(output.address, output.bytes) ||
+		    std::ranges::any_of(g_live_frames, [&](const auto& entry) {
+			    return TargetOverlapsRange(entry.first, entry.second, output.address, output.bytes);
+		    }) || !LibKernel::Memory::CheckGuestMemoryRange(output.address, output.bytes, false) ||
+		    !LibKernel::Memory::CheckGuestMemoryRange(output.address, output.bytes, true)) {
+			return std::nullopt;
+		}
+		const auto index = m_earlier_writes.size();
+		m_earlier_writes.push_back({output.address, output.bytes});
+		return index;
+	}
+
+	std::optional<NeoGuestBufferRange> ReserveAceBvhMorton(uint64_t address, const NeoQueue::DirectCompute& dispatch) {
+		constexpr uint32_t MaxWorkTriangles = 42'857u;
+		constexpr uint64_t RecordBytes = 16u;
+		const auto producer = m_ace_bvh_work.find(address);
+		if (producer == m_ace_bvh_work.end()) {
+			return std::nullopt;
+		}
+		auto& work = producer->second;
+		const auto& user = dispatch.user_sgprs;
+		const auto first = *user[12];
+		const auto count = *user[13];
+		if (work.remaining_triangles != 0u || work.total_triangles > MaxWorkTriangles ||
+		    work.next_morton_slice >= work.bounds_slices.size() || first != work.next_morton_triangle ||
+		    first >= work.total_triangles || count > work.total_triangles - first ||
+		    !work.morton_base || work.morton_base % alignof(uint32_t) != 0u ||
+		    AliasesRawWrite(address, AceBvhBoundsBytes, work.next_write) ||
+		    AliasesRawWrite(address + AceBvhBoundsBytes, AceBvhWorkBytes - AceBvhBoundsBytes, work.upload_write_end) ||
+		    !LibKernel::Memory::CheckGuestMemoryRange(address, AceBvhWorkBytes, false)) {
+			return std::nullopt;
+		}
+		const auto& bounds = *work.bounds_slices[work.next_morton_slice];
+		if (user[11] != bounds.user_sgprs[12] || user[13] != bounds.user_sgprs[14] ||
+		    !std::ranges::equal(std::span(user).first<8>(), std::span(bounds.user_sgprs).subspan<4, 8>())) {
+			return std::nullopt;
+		}
+		const NeoGuestBufferRange output {work.morton_base + uint64_t {first} * RecordBytes, uint64_t {count} * RecordBytes};
+		const auto write = ReserveAceBvhOutput(output);
+		if (!write) {
+			return std::nullopt;
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM) || defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+		work.morton_writes.push_back(*write);
+#endif
+		++work.next_morton_slice;
+		work.next_morton_triangle += count;
+		return output;
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM) || defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+	static bool HasAceBvhMortonWrites(NeoGuestBufferRange source, std::span<const NeoLutResources::Range> writes,
+	                                  std::span<const size_t> morton_writes) {
+		auto address = source.address;
+		const auto end = source.address + source.bytes;
+		size_t next = 0u;
+		for (size_t i = 0u; i < writes.size(); ++i) {
+			const auto& write = writes[i];
+			if (!TargetsOverlap(source.address, source.bytes, write.address, write.bytes)) {
+				continue;
+			}
+			if (next == morton_writes.size() || morton_writes[next] != i ||
+			    write.address != address || write.bytes > end - address) {
+				return false;
+			}
+			address += write.bytes;
+			++next;
+		}
+		return address == end && next == morton_writes.size();
+	}
+
+	auto FindAceBvhMortonOwner(NeoGuestBufferRange source) const {
+		constexpr uint64_t RecordBytes = 16u;
+		return std::ranges::find_if(m_ace_bvh_work, [&](const auto& entry) {
+			const auto& work = entry.second;
+			return work.morton_base == source.address &&
+			       uint64_t {work.total_triangles} * RecordBytes == source.bytes &&
+			       work.total_triangles != 0u && work.remaining_triangles == 0u &&
+			       work.next_morton_triangle == work.total_triangles &&
+			       work.next_morton_slice == work.bounds_slices.size();
+		});
+	}
+#endif
+
+	bool DispatchAceBvhMorton(const NeoQueue::DirectCompute& dispatch, const GuestShaderProgram& program,
+	                         NeoGuestBufferRange destination) {
+		const auto request = MakeBvhDispatchRequest(dispatch);
+		std::vector<uint8_t> output(destination.bytes);
+		NeoError error {};
+		const auto reader = +[](void*, uint64_t address, uint8_t* data, size_t bytes) -> int32_t {
+			return ReadOrderedCullMemory(address, data, bytes);
+		};
+		const auto status = neo_renderer_execute_guest_bvh_morton(
+		    g_live_renderer.get(), &request, program.words.data(), program.words.size(), reader, nullptr,
+		    destination.address, output.data(), output.size(), error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native BVH Morton records failed ({}): {}", status, error.data());
+			return false;
+		}
+		if (!LibKernel::Memory::TryCopyToGuestMemory(destination.address, output.data(), output.size())) {
+			m_error = "completed native BVH Morton records could not be published";
+			return false;
+		}
+		LogNeoVerbose("Neo guest completed {} native BVH Morton records at {:#x}\n", request.user_data[13],
+		              destination.address);
+		return true;
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM) || \
+    (defined(NEO_RENDERER_HAS_GUEST_BVH_SORT) && defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY))
+	bool CanAccessAceBvhRange(NeoGuestBufferRange range, bool writable) const {
+		return !AliasesPlannedTarget(range.address, range.bytes) &&
+		       !VideoOut::VideoOutNeoOverlapsRegisteredBuffer(range.address, range.bytes) &&
+		       std::ranges::none_of(g_live_frames, [&](const auto& entry) {
+			       return TargetOverlapsRange(entry.first, entry.second, range.address, range.bytes);
+		       }) &&
+		       LibKernel::Memory::CheckGuestMemoryRange(range.address, range.bytes, false) &&
+		       (!writable || LibKernel::Memory::CheckGuestMemoryRange(range.address, range.bytes, true));
+	}
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+	bool ReserveAceBvhSort(NeoGuestBufferRange range, unsigned pass) {
+		auto found = m_ace_bvh_sort_tables.find(range.address);
+		if (pass == 0u && found == m_ace_bvh_sort_tables.end()) {
+			const auto owner = FindAceBvhMortonOwner(range);
+			if (owner == m_ace_bvh_work.end() ||
+			    !HasAceBvhMortonWrites(range, m_earlier_writes, owner->second.morton_writes)) {
+				return false;
+			}
+			found = m_ace_bvh_sort_tables.emplace(range.address, AceBvhSortTable {
+			    .bytes = range.bytes, .work_address = owner->first, .upload_write_end = owner->second.upload_write_end,
+			    .next_write = m_earlier_writes.size(),
+			}).first;
+		}
+		if (found == m_ace_bvh_sort_tables.end() || found->second.bytes != range.bytes ||
+		    found->second.next_pass != pass || !ReserveAceBvhOutput(range, found->second.next_write)) {
+			return false;
+		}
+		found->second.next_write = m_earlier_writes.size();
+		++found->second.next_pass;
+		return true;
+	}
+
+	bool DispatchAceBvhSort(const NeoQueue::DirectCompute& dispatch, const GuestShaderProgram& program,
+	                       NeoGuestBufferRange table) {
+		const auto request = MakeBvhDispatchRequest(dispatch);
+		std::vector<uint8_t> output(table.bytes);
+		NeoError error {};
+		const auto reader = +[](void* context, uint64_t address, uint8_t* data, size_t bytes) -> int32_t {
+			const auto& range = *static_cast<const NeoGuestBufferRange*>(context);
+			return range.address == address && range.bytes == bytes && ReadOrderedCullMemory(address, data, bytes);
+		};
+		const auto status = neo_renderer_execute_guest_bvh_sort(
+		    g_live_renderer.get(), &request, program.words.data(), program.words.size(), reader, &table,
+		    table.address, output.data(), output.size(), error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native BVH sort failed ({}): {}", status, error.data());
+			return false;
+		}
+		if (!LibKernel::Memory::TryCopyToGuestMemory(table.address, output.data(), output.size())) {
+			m_error = "completed native BVH sort could not publish its Morton table";
+			return false;
+		}
+		LogNeoVerbose("Neo guest completed native BVH sort at {:#x}+{:#x}\n", table.address, table.bytes);
+		return true;
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY)
+	struct AceBvhTopologyBinding {
+		NeoGuestBvhTopologyViews views {};
+		const NeoQueue::WriteData* upload = nullptr;
+		std::array<uint32_t, 16> lookup {};
+	};
+
+	std::optional<AceBvhTopologyBinding> ReserveAceBvhTopology(
+	    uint64_t work_address, const NeoQueue::DirectCompute& dispatch, const GuestShaderProgram& program) {
+		const auto owner = m_ace_bvh_work.find(work_address);
+		if (owner == m_ace_bvh_work.end() || !owner->second.upload) {
+			return std::nullopt;
+		}
+		const auto& work = owner->second;
+		AceBvhTopologyBinding binding;
+		binding.upload = work.upload;
+		const auto& upload = *binding.upload;
+		const auto request = MakeBvhDispatchRequest(dispatch);
+		NeoError error {};
+		if (neo_renderer_validate_guest_bvh_topology(
+		        &request, program.words.data(), program.words.size(),
+		        reinterpret_cast<const uint8_t*>(upload.words.data()), upload.Bytes(),
+		        &binding.views, error.data(), error.size()) != NEO_RENDERER_OK) {
+			return std::nullopt;
+		}
+		const auto& views = binding.views;
+		const auto& morton = views.morton;
+		const auto sort = m_ace_bvh_sort_tables.find(morton.address);
+		const auto padded = std::max(128u, std::bit_ceil(request.groups[0]));
+		const auto passes = 1u + 2u * (std::bit_width(padded) - 8u);
+		if (sort == m_ace_bvh_sort_tables.end() || sort->second.bytes != morton.bytes ||
+		    sort->second.work_address != work_address || sort->second.upload_write_end != work.upload_write_end ||
+		    sort->second.next_pass != passes || AliasesRawWrite(morton.address, morton.bytes, sort->second.next_write) ||
+		    AliasesRawWrite(work_address, AceBvhBoundsBytes, work.next_write) ||
+		    AliasesRawWrite(work_address + AceBvhBoundsBytes, AceBvhWorkBytes - AceBvhBoundsBytes, work.upload_write_end)) {
+			return std::nullopt;
+		}
+		const auto lookup_rows = views.lookup.bytes / sizeof(uint32_t);
+		if (lookup_rows == 0u || lookup_rows > binding.lookup.size() || work.bounds_slices.size() != lookup_rows ||
+		    work.upload_prefix.size() < lookup_rows + 1u) {
+			return std::nullopt;
+		}
+		const auto prefix = work.upload_prefix.last(lookup_rows + 1u);
+		const auto singleton = [](const NeoQueue::OrderedOperation& operation, uint64_t address, uint32_t value) {
+			const auto* write = std::get_if<NeoQueue::WriteData>(&operation.value);
+			return write && operation.location.header == 0xc0033700u && write->control == 0x200u &&
+			       write->destination == address && write->words.size() == 1u && write->words.front() == value;
+		};
+		if (!singleton(prefix.back(), views.parent_root.address, 0u) ||
+		    AliasesRawWrite(views.parent_root.address, views.parent_root.bytes, work.upload_write_end) ||
+		    AliasesRawWrite(views.lookup.address, views.lookup.bytes, work.upload_write_end)) {
+			return std::nullopt;
+		}
+		uint32_t first = 0u;
+		for (size_t index = 0u; index < lookup_rows; ++index) {
+			const auto& bounds = *work.bounds_slices[index];
+			if (bounds.user_sgprs[12] != index ||
+			    !singleton(prefix[index], views.lookup.address + sizeof(uint32_t) * index, first)) {
+				return std::nullopt;
+			}
+			binding.lookup[index] = first;
+			first += *bounds.user_sgprs[14];
+		}
+		const std::array inputs {views.work, views.lookup, views.morton, views.parent_root};
+		if (first != request.groups[0] ||
+		    std::ranges::any_of(inputs, [&](auto span) { return !CanAccessAceBvhRange(span, false); }) ||
+		    std::ranges::any_of(views.outputs, [&](auto span) {
+			    return !CanAccessAceBvhRange(span, true) || AliasesRawWrite(span.address, span.bytes, 0u);
+		    })) {
+			return std::nullopt;
+		}
+		for (const auto span: views.outputs) {
+			m_earlier_writes.push_back({span.address, span.bytes});
+		}
+		return binding;
+	}
+
+	bool DispatchAceBvhTopology(const NeoQueue::DirectCompute& dispatch, const GuestShaderProgram& program,
+	                           const AceBvhTopologyBinding& binding) {
+		const auto& views = binding.views;
+		struct Input {
+			NeoGuestBufferRange range;
+			std::vector<uint8_t> retired {};
+		};
+		struct Reader {
+			const LiveGraphicsSubmission& live;
+			const AceBvhTopologyBinding& binding;
+			std::array<Input, 4> inputs;
+		} state {*this, binding, {{{views.work}, {views.lookup}, {views.morton}, {views.parent_root}}}};
+
+		const auto reader = +[](void* opaque, uint64_t address, uint8_t* data, size_t bytes) -> int32_t {
+			auto& read = *static_cast<Reader*>(opaque);
+			const auto match = [address, bytes](auto span) { return span.address == address && span.bytes == bytes; };
+			const auto input = std::ranges::find_if(read.inputs, [&](const auto& span) { return match(span.range); });
+			const auto& views = read.binding.views;
+			if (input == read.inputs.end()) {
+				return std::ranges::any_of(views.outputs, match) &&
+				       read.live.CanAccessAceBvhRange({address, bytes}, true) &&
+				       ReadOrderedCullMemory(address, data, bytes);
+			}
+			if (!input->retired.empty() || !read.live.CanAccessAceBvhRange(input->range, false) ||
+			    !ReadOrderedCullMemory(address, data, bytes)) {
+				return 0;
+			}
+			if ((match(views.work) &&
+			     std::memcmp(data + AceBvhBoundsBytes,
+			                 reinterpret_cast<const uint8_t*>(read.binding.upload->words.data()) + AceBvhBoundsBytes,
+			                 bytes - AceBvhBoundsBytes) != 0) ||
+			    (match(views.lookup) && std::memcmp(data, read.binding.lookup.data(), bytes) != 0)) {
+				return 0;
+			}
+			input->retired.assign(data, data + bytes);
+			return 1;
+		};
+		const auto request = MakeBvhDispatchRequest(dispatch);
+		std::vector<uint8_t> output(views.outputs[0].bytes + views.outputs[1].bytes + views.outputs[2].bytes);
+		NeoError error {};
+		const auto status = neo_renderer_execute_guest_bvh_topology(
+		    g_live_renderer.get(), &request, program.words.data(), program.words.size(), reader, &state,
+		    &views, output.data(), output.size(), error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native BVH topology failed ({}): {}", status, error.data());
+			return false;
+		}
+		std::vector<uint8_t> current;
+		for (const auto& input: state.inputs) {
+			current.resize(input.range.bytes);
+			if (input.retired.size() != current.size() || !CanAccessAceBvhRange(input.range, false) ||
+			    !ReadOrderedCullMemory(input.range.address, current.data(), current.size()) || current != input.retired) {
+				m_error = "native BVH topology input changed before publication";
+				return false;
+			}
+		}
+		std::array<LibKernel::Memory::GuestMemoryWrite, 3> writes;
+		size_t offset = 0u;
+		for (size_t index = 0u; index < writes.size(); ++index) {
+			const auto& span = views.outputs[index];
+			writes[index] = {span.address, output.data() + offset, span.bytes};
+			offset += span.bytes;
+		}
+		if (std::ranges::any_of(views.outputs, [&](auto span) { return !CanAccessAceBvhRange(span, true); }) ||
+		    !LibKernel::Memory::TryCopyToGuestMemory(writes)) {
+			m_error = "completed native BVH topology could not publish its three outputs";
+			return false;
+		}
+		LogNeoVerbose("Neo guest completed native BVH topology for {} leaves at {:#x}\n",
+		              request.groups[0], views.outputs[0].address);
+		return true;
+	}
+#endif
+
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_CLEAR)
+	static constexpr size_t AceBvhHistogramJobWords = 10u;
+	static constexpr size_t AceBvhHistogramBytes = 2048u * sizeof(uint32_t);
+
+	bool DispatchAceBvhHistogramClear(const NeoQueue::DirectCompute& dispatch, const GuestShaderProgram& program,
+	                                 const NeoQueue::WriteData& upload, NeoGuestBufferRange destination) {
+		std::array<uint32_t, AceBvhHistogramJobWords> job;
+		if (!LibKernel::Memory::TryCopyGuestMemory(upload.destination, job.data(), sizeof(job)) ||
+		    !std::ranges::equal(job, upload.words)) {
+			m_error = "native BVH histogram clear lost its ordered job upload";
+			return false;
+		}
+		const auto request = MakeBvhDispatchRequest(dispatch);
+		std::array<uint8_t, AceBvhHistogramBytes> output;
+		NeoError error {};
+		const auto status = neo_renderer_execute_guest_bvh_histogram_clear(
+		    g_live_renderer.get(), &request, program.words.data(), program.words.size(),
+		    destination.address, output.data(), output.size(), error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native BVH histogram clear failed ({}): {}", status, error.data());
+			return false;
+		}
+		if (!LibKernel::Memory::TryCopyToGuestMemory(destination.address, output.data(), output.size())) {
+			m_error = "completed native BVH histogram clear could not be published";
+			return false;
+		}
+		LogNeoVerbose("Neo guest completed native BVH histogram clear at {:#x}+{:#x}\n",
+		              destination.address, destination.bytes);
+		return true;
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM)
+	const char* ReserveAceBvhHistogram(const NeoGuestBvhHistogramViews& views, size_t clear_write,
+	                                  size_t& histogram_write) {
+		const auto& source = views.morton_records;
+		const auto& job = views.descriptor_block;
+		const auto& histogram = views.outputs[0];
+		const auto owner = FindAceBvhMortonOwner(source);
+		if (owner == m_ace_bvh_work.end() ||
+		    !HasAceBvhMortonWrites(source, m_earlier_writes, owner->second.morton_writes)) {
+			return "native BVH histogram requires its complete ordered Morton slab";
+		}
+		const auto matches = [](NeoLutResources::Range write, NeoGuestBufferRange range) {
+			return write.address == range.address && write.bytes == range.bytes;
+		};
+		if (clear_write == 0u || clear_write >= m_earlier_writes.size() ||
+		    !matches(m_earlier_writes[clear_write - 1u], job) ||
+		    !matches(m_earlier_writes[clear_write], histogram) ||
+		    AliasesRawWrite(job.address, job.bytes, clear_write) ||
+		    AliasesRawWrite(histogram.address, histogram.bytes, clear_write + 1u)) {
+			return "native BVH histogram lost its ordered descriptor upload or zero initializer";
+		}
+		const auto outputs = std::span(views.outputs);
+		if (!CanAccessAceBvhRange(job, false) || !CanAccessAceBvhRange(source, false) ||
+		    std::ranges::any_of(outputs, [&](auto range) { return !CanAccessAceBvhRange(range, true); }) ||
+		    std::ranges::any_of(outputs.subspan<1>(), [&](auto range) {
+			    return AliasesEarlierWrite(range.address, range.bytes);
+		    })) {
+			return "native BVH histogram requires protected, disjoint guest ranges";
+		}
+		histogram_write = m_earlier_writes.size();
+		for (const auto range: outputs) {
+			m_earlier_writes.push_back({range.address, range.bytes});
+		}
+		return nullptr;
+	}
+
+	bool DispatchAceBvhHistogram(const NeoQueue::DirectCompute& dispatch, const GuestShaderProgram& program,
+	                             const NeoGuestBvhHistogramViews& views, const NeoQueue::WriteData& upload,
+	                             std::vector<uint8_t>* retired_histogram = nullptr,
+	                             std::vector<uint8_t>* retired_morton = nullptr) {
+		struct ReadbackInput {
+			NeoGuestBufferRange range;
+			std::vector<uint8_t> bytes {};
+		};
+		struct Reads {
+			const LiveGraphicsSubmission& submission;
+			const NeoQueue::WriteData& upload;
+			std::array<ReadbackInput, 3> inputs;
+		} reads {*this, upload, {{{views.descriptor_block}, {views.morton_records}, {views.outputs[0]}}}};
+		// RunGraphics reaches this dispatch only after the admitted upload,
+		// Morton slices and histogram clear have all successfully published.
+		const auto reader = +[](void* user, uint64_t address, uint8_t* data, size_t bytes) -> int32_t {
+			auto& state = *static_cast<Reads*>(user);
+			const auto input = std::ranges::find_if(state.inputs, [&](const auto& candidate) {
+				return candidate.range.address == address && candidate.range.bytes == bytes;
+			});
+			if (input == state.inputs.end() || !input->bytes.empty() ||
+			    !state.submission.CanAccessAceBvhRange(input->range, false) ||
+			    !ReadOrderedCullMemory(address, data, bytes)) {
+				return 0;
+			}
+			if (input == state.inputs.begin() &&
+			    (state.upload.Bytes() != bytes || std::memcmp(data, state.upload.words.data(), bytes) != 0)) {
+				return 0;
+			}
+			input->bytes.assign(data, data + bytes);
+			return 1;
+		};
+		const auto request = MakeBvhDispatchRequest(dispatch);
+		const auto base = views.outputs[0].address;
+		std::vector<uint8_t> output(views.outputs[2].address + views.outputs[2].bytes - base);
+		NeoError error {};
+		const auto status = neo_renderer_execute_guest_bvh_histogram(
+		    g_live_renderer.get(), &request, program.words.data(), program.words.size(), reader, &reads,
+		    base, output.data(), output.size(), error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native BVH histogram failed ({}): {}", status, error.data());
+			return false;
+		}
+		std::vector<uint8_t> current;
+		for (const auto& input: reads.inputs) {
+			current.resize(input.range.bytes);
+			if (input.bytes.size() != current.size() || !CanAccessAceBvhRange(input.range, false) ||
+			    !ReadOrderedCullMemory(input.range.address, current.data(), current.size()) || current != input.bytes) {
+				m_error = "native BVH histogram input changed before publication";
+				return false;
+			}
+		}
+		if (std::ranges::any_of(views.outputs, [&](auto range) { return !CanAccessAceBvhRange(range, true); }) ||
+		    !LibKernel::Memory::TryCopyToGuestMemory(base, output.data(), output.size())) {
+			m_error = "completed native BVH histogram could not publish its three outputs";
+			return false;
+		}
+		if (retired_histogram) {
+			retired_histogram->assign(output.begin(), output.begin() + views.outputs[0].bytes);
+		}
+		if (retired_morton) {
+			*retired_morton = std::move(reads.inputs[1].bytes);
+		}
+		LogNeoVerbose("Neo guest completed native BVH histogram for {} Morton records at {:#x}\n",
+		              request.user_data[6], base);
+		return true;
+	}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN)
+	const char* ReserveAceBvhHistogramScan(const NeoGuestBvhHistogramScanViews& views, size_t clear_write,
+	                                      size_t histogram_write, size_t* scan_write = nullptr) {
+		const auto& job = views.descriptor_block;
+		const auto& bins = views.histogram;
+		const auto matches = [](NeoLutResources::Range write, NeoGuestBufferRange range) {
+			return write.address == range.address && write.bytes == range.bytes;
+		};
+		if (clear_write == 0u || clear_write >= histogram_write ||
+		    histogram_write >= m_earlier_writes.size() ||
+		    !matches(m_earlier_writes[clear_write - 1u], job) ||
+		    !matches(m_earlier_writes[clear_write], bins) ||
+		    !matches(m_earlier_writes[histogram_write], bins) ||
+		    AliasesRawWrite(job.address, job.bytes, clear_write) ||
+		    AliasesRawWrite(bins.address, bins.bytes, histogram_write + 1u)) {
+			return "native BVH histogram scan lost its ordered FC30 writer or job upload";
+		}
+		if (!CanAccessAceBvhRange(job, false) || !CanAccessAceBvhRange(bins, true)) {
+			return "native BVH histogram scan requires protected histogram and descriptor ranges";
+		}
+		if (scan_write) {
+			*scan_write = m_earlier_writes.size();
+		}
+		m_earlier_writes.push_back({bins.address, bins.bytes});
+		return nullptr;
+	}
+
+	bool DispatchAceBvhHistogramScan(const NeoQueue::DirectCompute& dispatch, const GuestShaderProgram& program,
+	                                 const NeoGuestBvhHistogramScanViews& views, const NeoQueue::WriteData& upload,
+	                                 uint32_t producer_groups, std::span<const uint8_t> retired_histogram,
+	                                 std::vector<uint8_t>* scan_result = nullptr) {
+		if (retired_histogram.size() != views.histogram.bytes || upload.destination != views.descriptor_block.address ||
+		    upload.Bytes() != views.descriptor_block.bytes) {
+			m_error = "native BVH histogram scan needs its matching retired FC30 output";
+			return false;
+		}
+		struct Reads {
+			const LiveGraphicsSubmission& submission;
+			const NeoGuestBvhHistogramScanViews& views;
+			const NeoQueue::WriteData& upload;
+			std::span<const uint8_t> retired;
+		} reads {*this, views, upload, retired_histogram};
+		const auto reader = +[](void* user, uint64_t address, uint8_t* data, size_t bytes) -> int32_t {
+			const auto& state = *static_cast<const Reads*>(user);
+			const auto& job = state.views.descriptor_block;
+			const auto& bins = state.views.histogram;
+			if (address == job.address && bytes == job.bytes &&
+			    state.submission.CanAccessAceBvhRange(job, false) &&
+			    ReadOrderedCullMemory(address, data, bytes)) {
+				return std::memcmp(data, state.upload.words.data(), bytes) == 0;
+			}
+			return address == bins.address && bytes == bins.bytes &&
+			       state.submission.CanAccessAceBvhRange(bins, true) &&
+			       ReadOrderedCullMemory(address, data, bytes) && std::memcmp(data, state.retired.data(), bytes) == 0;
+		};
+		const auto request = MakeBvhDispatchRequest(dispatch);
+		std::array<uint8_t, AceBvhHistogramBytes> output;
+		NeoError error {};
+		const auto status = neo_renderer_execute_guest_bvh_histogram_scan(
+		    g_live_renderer.get(), &request, program.words.data(), program.words.size(), producer_groups,
+		    reader, &reads, views.histogram.address, output.data(), output.size(), error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native BVH histogram scan failed ({}): {}", status, error.data());
+			return false;
+		}
+		std::array<uint8_t, AceBvhHistogramJobWords * sizeof(uint32_t)> current_job;
+		std::array<uint8_t, AceBvhHistogramBytes> current_bins;
+		if (!reader(&reads, views.descriptor_block.address, current_job.data(), current_job.size()) ||
+		    !reader(&reads, views.histogram.address, current_bins.data(), current_bins.size())) {
+			m_error = "native BVH histogram scan lost its ordered inputs before publication";
+			return false;
+		}
+		if (!LibKernel::Memory::TryCopyToGuestMemory(views.histogram.address, output.data(), output.size())) {
+			m_error = "completed native BVH histogram scan could not be published";
+			return false;
+		}
+		if (scan_result) {
+			scan_result->assign(output.begin(), output.end());
+		}
+		LogNeoVerbose("Neo guest completed native BVH histogram scan at {:#x}+{:#x}\n",
+		              views.histogram.address, views.histogram.bytes);
+		return true;
+	}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+	static constexpr size_t AceBvhRadixDigits = 8u;
+	static constexpr size_t AceBvhRadixRowBytes = AceBvhHistogramBytes / AceBvhRadixDigits;
+
+	struct AceBvhRadixState {
+		std::vector<uint8_t> morton;
+		std::vector<uint8_t> histogram;
+		std::vector<uint8_t> scratch;
+		uint32_t next_digit = 0u;
+	};
+
+	static bool SameRadixRange(NeoGuestBufferRange lhs, NeoGuestBufferRange rhs) {
+		return lhs.address == rhs.address && lhs.bytes == rhs.bytes;
+	}
+
+	const char* ReserveAceBvhRadixPass(const NeoGuestBvhRadixViews& views, const NeoGuestBvhHistogramViews& producer,
+	                                  size_t clear_write, size_t fc30_write, size_t scan_write,
+	                                  std::optional<size_t> previous_write, size_t& output_write) {
+		const auto count = m_earlier_writes.size();
+		const auto matches = [&](size_t index, NeoGuestBufferRange range) {
+			const auto& write = m_earlier_writes[index];
+			return write.address == range.address && write.bytes == range.bytes;
+		};
+		const auto scratch_writer = previous_write ? *previous_write + 1u : fc30_write + 1u;
+		const auto& histogram = producer.outputs[0];
+		const auto& counters = producer.outputs[2];
+		if (clear_write == 0u || clear_write >= fc30_write || fc30_write >= scan_write ||
+		    scan_write - fc30_write <= 2u ||
+		    scan_write >= count || views.digit >= AceBvhRadixDigits ||
+		    (views.digit == 0u) != !previous_write ||
+		    (previous_write && (*previous_write <= scan_write || *previous_write >= count ||
+		                        count - *previous_write <= 2u || !matches(*previous_write, views.source))) ||
+		    !matches(clear_write - 1u, views.descriptor_block) || !matches(scan_write, histogram) ||
+		    !matches(scratch_writer, views.scratch) || !matches(fc30_write + 2u, counters) ||
+		    !SameRadixRange(views.prefix_row,
+		                    {histogram.address + AceBvhRadixRowBytes * views.digit, AceBvhRadixRowBytes}) ||
+		    !SameRadixRange(views.counter, {counters.address + sizeof(uint32_t) * views.digit, sizeof(uint32_t)}) ||
+		    (views.digit == 0u && !SameRadixRange(views.source, producer.morton_records))) {
+			return "native BVH radix pass lost its exact FC30, B696 or prior digit writer";
+		}
+		const auto conflicts_after = [&](NeoGuestBufferRange range, size_t first) {
+			return AliasesRawWrite(range.address, range.bytes, first);
+		};
+		if (conflicts_after(views.descriptor_block, clear_write) ||
+		    conflicts_after(views.prefix_row, scan_write + 1u) ||
+		    conflicts_after(views.source, previous_write ? *previous_write + 1u : fc30_write) ||
+		    conflicts_after(views.destination, previous_write.value_or(0u)) ||
+		    conflicts_after(views.scratch, scratch_writer + 1u) ||
+		    conflicts_after(views.counter, fc30_write + 3u)) {
+			return "native BVH radix pass has an intervening overlapping writer";
+		}
+		for (const auto range: {views.descriptor_block, views.source, views.prefix_row}) {
+			if (!CanAccessAceBvhRange(range, false)) {
+				return "native BVH radix pass requires protected descriptor, source and scanned bins";
+			}
+		}
+		const std::array outputs {views.destination, views.scratch, views.counter};
+		if (std::ranges::any_of(outputs, [&](auto range) { return !CanAccessAceBvhRange(range, true); })) {
+			return "native BVH radix pass requires protected writable outputs";
+		}
+		output_write = count;
+		for (const auto range: outputs) {
+			m_earlier_writes.push_back({range.address, range.bytes});
+		}
+		return nullptr;
+	}
+
+	bool DispatchAceBvhRadixPass(const NeoQueue::DirectCompute& dispatch, const GuestShaderProgram& program,
+	                             const NeoGuestBvhRadixViews& views, const NeoQueue::WriteData& upload,
+	                             AceBvhRadixState& state) {
+		if (views.digit >= AceBvhRadixDigits || state.next_digit != views.digit || state.morton.size() != views.source.bytes ||
+		    state.histogram.size() != AceBvhHistogramBytes || state.scratch.size() != views.scratch.bytes ||
+		    upload.destination != views.descriptor_block.address || upload.Bytes() != views.descriptor_block.bytes) {
+			m_error = "native BVH radix pass has no matching retired input snapshot";
+			return false;
+		}
+		struct ReadInput {
+			NeoGuestBufferRange range;
+			std::span<const uint8_t> before;
+		};
+		struct Reads {
+			const LiveGraphicsSubmission& submission;
+			const std::array<ReadInput, 5> inputs;
+		};
+		const std::array<uint8_t, sizeof(uint32_t)> zero {};
+		Reads reads {*this, {{{views.descriptor_block,
+		                             {reinterpret_cast<const uint8_t*>(upload.words.data()), upload.Bytes()}},
+		                            {views.source, state.morton},
+		                            {views.prefix_row, std::span(state.histogram).subspan(
+		                                views.digit * AceBvhRadixRowBytes, AceBvhRadixRowBytes)},
+		                            {views.scratch, state.scratch},
+		                            {views.counter, zero}}}};
+		const auto reader = +[](void* user, uint32_t role, uint64_t address, uint8_t* data, size_t bytes) -> int32_t {
+			const auto& state = *static_cast<const Reads*>(user);
+			if (role >= state.inputs.size()) {
+				return 0;
+			}
+			const auto& input = state.inputs[role];
+			return address == input.range.address && bytes == input.range.bytes && bytes == input.before.size() &&
+			       state.submission.CanAccessAceBvhRange(input.range, false) &&
+			       ReadOrderedCullMemory(address, data, bytes) && std::memcmp(data, input.before.data(), bytes) == 0;
+		};
+		const auto request = MakeBvhDispatchRequest(dispatch);
+		NeoError error {};
+		NeoGuestBvhRadixPlan* raw_plan = nullptr;
+		NeoGuestBvhRadixViews sealed {};
+		const auto prepare = neo_renderer_validate_guest_bvh_radix_pass(
+		    &request, program.words.data(), program.words.size(), reader, &reads,
+		    &raw_plan, &sealed, error.data(), error.size());
+		const std::unique_ptr<NeoGuestBvhRadixPlan, decltype(&neo_renderer_destroy_guest_bvh_radix_pass)>
+		    plan(raw_plan, neo_renderer_destroy_guest_bvh_radix_pass);
+		if (prepare != NEO_RENDERER_OK || !plan) {
+			m_error = fmt::format("native BVH radix pass validation failed ({}): {}", prepare, error.data());
+			return false;
+		}
+		const std::array reserved {views.descriptor_block, views.source, views.destination, views.prefix_row,
+		                           views.scratch, views.counter};
+		const std::array checked {sealed.descriptor_block, sealed.source, sealed.destination, sealed.prefix_row,
+		                          sealed.scratch, sealed.counter};
+		if (sealed.digit != views.digit || !std::ranges::equal(reserved, checked, SameRadixRange)) {
+			m_error = "native BVH radix pass differs from its reserved views";
+			return false;
+		}
+		const std::array ranges {views.destination, views.scratch, views.counter};
+		std::array<std::vector<uint8_t>, ranges.size()> staging;
+		std::array<NeoGuestBvhRadixOutput, ranges.size()> output;
+		for (size_t i = 0u; i < ranges.size(); ++i) {
+			staging[i].resize(ranges[i].bytes);
+			output[i] = {ranges[i], staging[i].data()};
+		}
+		const auto status = neo_renderer_execute_guest_bvh_radix_pass(
+		    g_live_renderer.get(), plan.get(), output.data(), output.size(), error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native BVH radix pass {} failed ({}): {}", views.digit, status, error.data());
+			return false;
+		}
+
+		std::vector<uint8_t> current;
+		for (uint32_t role = 0u; role < reads.inputs.size(); ++role) {
+			const auto span = reads.inputs[role].range;
+			current.resize(span.bytes);
+			if (!reader(&reads, role, span.address, current.data(), current.size())) {
+				m_error = "native BVH radix pass input changed before publication";
+				return false;
+			}
+		}
+		std::array<LibKernel::Memory::GuestMemoryWrite, ranges.size()> writes;
+		for (size_t i = 0u; i < ranges.size(); ++i) {
+			writes[i] = {ranges[i].address, staging[i].data(), staging[i].size()};
+		}
+		if (std::ranges::any_of(ranges, [&](auto range) { return !CanAccessAceBvhRange(range, true); }) ||
+		    !LibKernel::Memory::TryCopyToGuestMemory(writes)) {
+			m_error = "completed native BVH radix pass could not publish its three outputs";
+			return false;
+		}
+		state.morton = std::move(staging[0]);
+		state.scratch = std::move(staging[1]);
+		++state.next_digit;
+		LogNeoVerbose("Neo guest completed native BVH radix pass {} at {:#x}+{:#x}\n", views.digit,
+		              views.destination.address, views.destination.bytes);
+		return true;
+	}
+#endif
+#endif
+
+#endif
+#endif
+
+#endif
+#endif
 
 #if defined(NEO_RENDERER_HAS_GUEST_BB3B) && defined(NEO_RENDERER_HAS_GUEST_CULL)
 	static bool IsBb3bDispatch(const NeoQueue::DirectCompute& dispatch) {
@@ -2035,6 +3013,73 @@ public:
 	}
 #endif
 
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+	static std::optional<TileListInitializer> GetTileListInitializer(const NeoQueue::DirectCompute& dispatch) {
+		if (!dispatch.program_guest_va || dispatch.launch.initiator != 0x8041u || dispatch.rsrc3 != 0u ||
+		    dispatch.thread_registers != std::array<std::optional<uint32_t>, 3> {32u, 1u, 1u} ||
+		    std::ranges::any_of(dispatch.start, [](auto start) { return start.value_or(0u) != 0u; }) ||
+		    !dispatch.user_sgprs[2] || !dispatch.user_sgprs[3] || *dispatch.user_sgprs[3] > 0xffffu) {
+			return std::nullopt;
+		}
+		const bool setup = dispatch.rsrc1 == 0x402c0040u && dispatch.rsrc2 == 0x88u &&
+		                   dispatch.launch.counts == std::array {5120u, 1u, 1u};
+		const bool clear = dispatch.rsrc1 == 0x402c0080u && dispatch.rsrc2 == 0x188u &&
+		                   dispatch.launch.counts == std::array {1024u, 5u, 1u};
+		if (!setup && !clear) {
+			return std::nullopt;
+		}
+		const auto dwords = setup ? 48u : 24u;
+		const auto hash = setup ? 0x81df546d78a54892ull : 0x739c594b5b76b5e7ull;
+		const auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, dwords);
+		return program && program->hash == hash && program->words.size() == dwords &&
+		       program->type == Prospero::ShaderBinaryType::kCs && program->scratch_size_dwords == 0u
+		           ? std::optional {setup ? TileListInitializer::Setup : TileListInitializer::Clear}
+		           : std::nullopt;
+	}
+
+	bool AuthorizeTileListInitializerSequence(TileListInitializerSequence sequence) {
+		if (m_tile_list_initializers) {
+			return false;
+		}
+		m_tile_list_initializers.emplace(std::move(sequence));
+		return true;
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP)
+	static bool IsTileListRasterSetupDispatch(const NeoQueue::DirectCompute& dispatch) {
+		if (!dispatch.program_guest_va || dispatch.launch.initiator != 0x41u ||
+		    dispatch.rsrc1 != 0x402c0081u || dispatch.rsrc2 != 0x0b8au || dispatch.rsrc3 != 0u ||
+		    dispatch.launch.counts != std::array {10u, 6u, 64u} ||
+		    dispatch.thread_registers != std::array<std::optional<uint32_t>, 3> {8u, 8u, 1u} ||
+		    std::ranges::any_of(dispatch.start, [](auto start) { return start.value_or(0u) != 0u; }) ||
+		    !dispatch.user_sgprs[2] || !dispatch.user_sgprs[3] || *dispatch.user_sgprs[3] > 0xffffu ||
+		    dispatch.user_sgprs[4] != 3u) {
+			return false;
+		}
+		const auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, 80u);
+		return program && program->hash == 0x12a4c2d1d106bb48ull && program->words.size() == 80u &&
+		       program->type == Prospero::ShaderBinaryType::kCs && program->scratch_size_dwords == 0u;
+	}
+
+	bool AuthorizeTileListRasterSetup(const NeoPm4::PacketLocation& dispatch, NeoQueue::SnapshotRange label) {
+		if (!m_tile_list_initializers ||
+		    m_next_tile_list_initializer != m_tile_list_initializers->dispatches.size() ||
+		    m_tile_list_raster_setup_label || m_prepared_tile_list_raster_setup) {
+			return false;
+		}
+		const auto& completion = m_tile_list_initializers->completion;
+		if (dispatch.buffer_guest_va != completion.buffer_guest_va ||
+		    dispatch.dword_offset < completion.dword_offset ||
+		    dispatch.dword_offset - completion.dword_offset != 0x38u) {
+			return false;
+		}
+		m_tile_list_raster_setup_label = label;
+		return true;
+	}
+#endif
+#endif
+
 #if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST)
 	static bool IsTileListDispatch(const NeoQueue::DirectCompute& dispatch) {
 		if (!dispatch.program_guest_va || dispatch.launch.initiator != 0x41u ||
@@ -2072,6 +3117,12 @@ public:
 	}
 #endif
 
+#if defined(NEO_RENDERER_HAS_GPU_DEPTH_ATLAS_VALIDATION) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+	static bool IsDepthAtlasTableRaster(const NeoGraphics::FirstDraw& draw) {
+		return GetDepthAtlasTableProfile(draw) != nullptr;
+	}
+#endif
+
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID)
 	static bool IsPackedGridDispatch(const NeoQueue::DirectCompute& dispatch) {
 		const auto stage = GetWorklistStage(dispatch);
@@ -2084,7 +3135,9 @@ public:
 		}
 		return stage == WorklistStage::PackedGridReduce || stage == WorklistStage::PackedGridAdd ||
 		       stage == WorklistStage::PackedGridActivation || stage == WorklistStage::PackedGridProject ||
-		       stage == WorklistStage::PackedGridTailAdd ||
+		       stage == WorklistStage::PackedGridTailAdd || stage == WorklistStage::PackedGridHalfDot ||
+		       stage == WorklistStage::PackedGridD16Copy || stage == WorklistStage::PackedGridScalarCopy ||
+		       stage == WorklistStage::PackedGridD16Accumulate ||
 		       stage == WorklistStage::PackedGridGather || stage == WorklistStage::PackedGridGatherSmall ||
 		       stage == WorklistStage::PackedGridMultiply || stage == WorklistStage::PackedGridElementAdd ||
 		       stage == WorklistStage::PackedGridSmallProject || stage == WorklistStage::PackedGridScalarProject ||
@@ -2096,6 +3149,11 @@ public:
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_PERMUTE_CONCAT)
 	static bool IsPackedGridFinalPermutation(const NeoQueue::DirectCompute& dispatch) {
 		return GetWorklistStage(dispatch) == WorklistStage::PackedGridFinalPermute;
+	}
+
+	static bool IsPackedGridExternalPermutation(const NeoQueue::DirectCompute& dispatch) {
+		return dispatch.launch.counts[0] == 242u &&
+		       GetWorklistStage(dispatch) == WorklistStage::PackedGridPermute;
 	}
 #endif
 #endif
@@ -2205,6 +3263,17 @@ public:
 			return "native indirect compute requires a verified ordered shader endpoint";
 		}
 		if (const auto* dispatch = std::get_if<NeoQueue::DirectCompute>(&operation.value)) {
+#if defined(NEO_RENDERER_HAS_GUEST_RGB10_CLEAR)
+			if (IsRgb10Clear(*dispatch)) {
+				return PrepareRgb10Clear(*dispatch);
+			}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_STENCIL_MATERIAL) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT) && \
+    defined(NEO_RENDERER_HAS_GUEST_DEPTH_RECTANGLE)
+			if (IsWorldMaterialResolve(*dispatch)) {
+				return PrepareWorldMaterialResolve(*dispatch);
+			}
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_HDR_DISPATCH_ARGS) && defined(NEO_RENDERER_HAS_GUEST_BB3B) && \
     defined(NEO_RENDERER_HAS_GUEST_CULL) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 			if (const auto stage = GetHdrArgsStage(*dispatch)) {
@@ -2261,6 +3330,19 @@ public:
 			if (const auto stage = GetWorklistStage(*dispatch)) {
 				return PrepareWorklist(*dispatch, *stage, dispatch->launch.counts,
 				                       dispatch->launch.initiator);
+			}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+			if (const auto kind = GetTileListInitializer(*dispatch)) {
+				return PrepareTileListInitializer(*dispatch, *kind);
+			}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL) && \
+    defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP)
+			if (m_tile_list_raster_setup_label && IsTileListRasterSetupDispatch(*dispatch)) {
+				return PrepareTileListRasterSetup(*dispatch);
 			}
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST)
@@ -2378,6 +3460,16 @@ public:
 			return PrepareBarrier(release->barrier);
 		} else if (const auto* copy = std::get_if<NeoQueue::DmaCopy>(&operation.value)) {
 			return PrepareDmaCopy(*copy);
+		} else if (const auto* write = std::get_if<NeoQueue::WriteData>(&operation.value)) {
+			const auto address = write->destination;
+			const auto bytes = write->Bytes();
+			if (AliasesPlannedTarget(address, bytes) || VideoOut::VideoOutNeoOverlapsRegisteredBuffer(address, bytes) ||
+			    std::ranges::any_of(g_live_frames, [&](const auto& entry) {
+				    return TargetOverlapsRange(entry.first, entry.second, address, bytes);
+			    }) || !LibKernel::Memory::CheckGuestMemoryRange(address, bytes, true)) {
+				return "native WRITE_DATA needs a mapped destination outside owned color surfaces";
+			}
+			m_earlier_writes.push_back({address, bytes});
 		} else if (const auto* barrier = std::get_if<NeoQueue::Barrier>(&operation.value)) {
 			return PrepareBarrier(*barrier);
 		}
@@ -2636,6 +3728,59 @@ public:
 		}
 	}
 
+	void CaptureFailedIndirectDepthAtlas(std::span<const NeoQueue::OrderedOperation> tail,
+	                                     uint64_t submission_address) const {
+		if (!Config::GraphicsDebugDumpEnabled() || tail.empty()) {
+			return;
+		}
+		const auto* first = std::get_if<NeoQueue::IndirectDraw>(&tail.front().value);
+		if (!first || !IsNeoIndirectDepthAtlasCapture(*first)) {
+			return;
+		}
+		const auto& depth_context = first->draw.context;
+		constexpr std::array depth_registers {Pm4::DB_Z_READ_BASE, Pm4::DB_Z_READ_BASE_HI,
+		    Pm4::DB_Z_WRITE_BASE, Pm4::DB_Z_WRITE_BASE_HI, Pm4::DB_HTILE_DATA_BASE, Pm4::DB_HTILE_DATA_BASE_HI};
+		std::vector<NeoQueue::SnapshotRange> writes;
+		for (const auto& write: std::span(m_earlier_writes).subspan(m_completed_raw_write_count)) {
+			writes.push_back({write.address, write.bytes});
+		}
+		for (const auto& [address, frame]: g_live_frames) {
+			if (frame.dirty) {
+				writes.push_back({address, frame.tiled_bytes});
+				if (frame.dcc.size != 0u) {
+					writes.push_back({frame.dcc.address, frame.dcc.size});
+				}
+			}
+		}
+		for (const auto& operation: tail.first(std::min<size_t>(tail.size(), 8u))) {
+			const auto* draw = std::get_if<NeoQueue::IndirectDraw>(&operation.value);
+			if (!draw || !IsNeoIndirectDepthAtlasCapture(*draw) || std::ranges::any_of(depth_registers, [&](auto reg) {
+			        return draw->draw.context.Value(reg) != depth_context.Value(reg);
+			    })) {
+				break;
+			}
+			std::array<uint32_t, 4> args {};
+			const auto producers = m_indirect_culls | std::views::reverse;
+			const auto owner = std::ranges::find_if(producers, [&](const auto& cull) {
+				const auto& range = cull.allocation.counts;
+				return range.bytes >= sizeof(args) && draw->args_guest_va >= range.address &&
+				       draw->args_guest_va - range.address <= range.bytes - sizeof(args) &&
+				       (draw->args_guest_va - range.address) % 32u == 0u;
+			});
+			if (owner == producers.end() || !owner->completed_views ||
+			    owner->write_index + 2u > m_completed_raw_write_count ||
+			    AliasesRawWrite(draw->args_guest_va, sizeof(args), owner->write_index + 2u) ||
+			    AliasesRawWrite(owner->completed_views->list.address, owner->completed_views->list.bytes,
+			                    owner->write_index + 2u) ||
+			    !ReadOrderedCullMemory(draw->args_guest_va, args.data(), sizeof(args))) {
+				continue;
+			}
+			const auto& list = owner->completed_views->list;
+			CaptureNeoIndirectDepthAtlas(*draw, submission_address, args, owner->args_address,
+			                             {list.address, list.bytes}, writes, draw == first);
+		}
+	}
+
 	void CaptureOrderedWorldDraw(const NeoQueue::IndirectDraw& draw, uint64_t submission_address,
 	                             size_t* remaining = nullptr,
 	                             std::span<const NeoQueue::SnapshotRange> possible_writes = {},
@@ -2720,7 +3865,8 @@ public:
 		return draw.location.header == 0xc0032400u && !draw.indices && draw.primitive_type == 1u &&
 		       draw.initiator == 2u && draw.shader_stages == 0x82030u &&
 		       draw.context.Value(Pm4::CB_TARGET_MASK) == 0x0003ffffu &&
-		       (gs74df || NeoWorldMrt::HasGsA209Raster(draw));
+		       (gs74df || NeoWorldMrt::HasGs74dfFold3Raster(draw) || NeoWorldMrt::HasGsA209Raster(draw) ||
+		        NeoWorldMrt::HasAceCompactGs5aafRaster(draw) || NeoWorldMrt::HasAceCompactGs9546Raster(draw));
 	}
 
 	void CaptureFailedStandaloneWorldDraw(const NeoQueue::IndirectDraw& indirect, uint64_t submission_address,
@@ -2735,6 +3881,8 @@ public:
 		const auto selector = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + 10u).value_or(0u);
 		const bool gs175d = selector == 0u && draw.gs.rsrc1 == 0x022c0320u && draw.gs.rsrc2 == 0x00090018u &&
 		                   draw.ps.rsrc1 == 0x022c028bu && draw.ps.rsrc2 == 0x18u;
+		const bool ace_5aaf = NeoWorldMrt::HasAceCompactGs5aafRaster(draw);
+		const bool ace_9546 = NeoWorldMrt::HasAceCompactGs9546Raster(draw);
 		const bool gs_a209 = NeoWorldMrt::HasGsA209Raster(draw);
 		const bool ace_indexed = draw.gs.rsrc1 == 0x022c028du && draw.gs.rsrc2 == 0x00090018u &&
 		    (draw.ps.rsrc1 == 0x022c0208u || draw.ps.rsrc1 == 0x022c0249u) &&
@@ -2743,9 +3891,10 @@ public:
 		    draw.ps.rsrc1 == 0x022c0208u && draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + 10u) == 0u;
 		const bool gs6dce_candidate = NeoWorldMrt::IsStandaloneGs6dce(draw);
 		const bool gs93f3 = NeoWorldMrt::IsStandaloneGs93f3(draw);
+		const bool gs93f3_folded = NeoWorldMrt::IsAceFoldedGs93f3(draw);
 		if (!Config::GraphicsDebugDumpEnabled() ||
 		    (!ace_grouped && !ace_indexed && !gs9302 && !gs7f03 && !gs8661 && !gs175d && !gs_a57e_candidate &&
-		     !gs6dce_candidate && !gs93f3 && !gs_a209 &&
+		     !gs6dce_candidate && !gs93f3 && !gs93f3_folded && !gs_a209 && !ace_5aaf && !ace_9546 &&
 		     !NeoWorldMrt::IsStandaloneDither(draw) &&
 		     !NeoWorldMrt::IsStandaloneDitherZeroOnly(draw)) ||
 		    AliasesPlannedTarget(indirect.args_guest_va, sizeof(args)) ||
@@ -2783,6 +3932,17 @@ public:
 			CaptureWorldRasterBacking(draw, true, writes, 3u);
 			return;
 		}
+		if (gs93f3_folded) {
+			const auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, 964u);
+			const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, 1096u);
+			if (args == std::array {2u, 1u, 0u, 0u} && gs && ps &&
+			    gs->hash == 0x93f3a1fc288233c7ull && ps->hash == 0xfdc835978ea01752ull &&
+			    gs->words.size() == 964u && ps->words.size() == 1096u &&
+			    gs->scratch_size_dwords == 0u && ps->scratch_size_dwords == 0u) {
+				CaptureWorldRasterBacking(draw, true, writes);
+			}
+			return;
+		}
 		if (gs93f3) {
 			// The ordered point diagnostic already records 93F3's inputs and arguments.
 			if (world) {
@@ -2795,6 +3955,25 @@ public:
 			const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, 1328u);
 			if (args[0] > 0u && args[0] <= 128u && args == std::array {args[0], 1u, 0u, 0u} &&
 			    gs && ps && gs->hash == 0x175d1d82bd71f700ull && ps->hash == 0x3da56407cfe8f9edull) {
+				CaptureWorldRasterBacking(draw, true, writes);
+			}
+			return;
+		}
+		if (ace_5aaf || ace_9546) {
+			using namespace NeoWorldMrt;
+			const auto gs_words = ace_9546 ? CompactGs9546Words : CompactGs5aafWords;
+			const auto ps_words = ace_9546 ? CompactPs2120Words : CompactPs0d45Words;
+			const auto gs_hash = ace_9546 ? CompactGs9546Hash : CompactGs5aafHash;
+			const auto ps_hash = ace_9546 ? CompactPs2120Hash : CompactPs0d45Hash;
+			const auto raster = ace_9546 ? CheckedRaster::AceCompactGs9546 : CheckedRaster::AceCompactGs5aaf;
+			const auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, gs_words);
+			const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, ps_words);
+			if (args[0] > 0u && args[0] <= 16u && args == std::array {args[0], 1u, 0u, 0u} &&
+			    gs && ps && gs->hash == gs_hash && ps->hash == ps_hash &&
+			    gs->words.size() == gs_words && ps->words.size() == ps_words &&
+			    gs->type == Prospero::ShaderBinaryType::kGs && ps->type == Prospero::ShaderBinaryType::kPs &&
+			    gs->scratch_size_dwords == 0u && ps->scratch_size_dwords == 0u &&
+			    Decode(draw, false, false, false, raster)) {
 				CaptureWorldRasterBacking(draw, true, writes);
 			}
 			return;
@@ -2842,8 +4021,19 @@ public:
 
 	void CaptureFailedDirectWorldDraw(const NeoGraphics::FirstDraw& draw) const {
 #if defined(NEO_RENDERER_HAS_GUEST_DEPTH_RECTANGLE)
-		if (!Config::GraphicsDebugDumpEnabled() || !NeoWorldMrt::IsDirectPalette(draw) ||
-		    !DecodeWorldAttachments(draw)) {
+		if (!Config::GraphicsDebugDumpEnabled()) {
+			return;
+		}
+		if (NeoWorldMrt::PaletteColorDiagnosticRaster(draw)) {
+			const auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, NeoWorldMrt::PaletteColorDiagnosticGsWords);
+			const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, NeoWorldMrt::PaletteColorDiagnosticPsWords);
+			if (!gs || !ps || gs->hash != NeoWorldMrt::PaletteColorDiagnosticGsHash ||
+			    ps->hash != NeoWorldMrt::PaletteColorDiagnosticPsHash ||
+			    gs->words.size() != NeoWorldMrt::PaletteColorDiagnosticGsWords ||
+			    ps->words.size() != NeoWorldMrt::PaletteColorDiagnosticPsWords) {
+				return;
+			}
+		} else if (!NeoWorldMrt::IsDirectPalette(draw) || !DecodeWorldAttachments(draw)) {
 			return;
 		}
 		const auto prepared = std::ranges::find_if(m_draws, [&](const auto& entry) {
@@ -3228,9 +4418,11 @@ public:
 			    (operation.stage == WorklistStage::Initialize && operation.program.hash == 0xce20f2fa9e769eb4ull) ||
 			    operation.stage == WorklistStage::PackedGridReduce || operation.stage == WorklistStage::PackedGridAdd ||
 			    operation.stage == WorklistStage::PackedGridActivation || operation.stage == WorklistStage::PackedGridProject ||
-			    operation.stage == WorklistStage::PackedGridTailAdd ||
+			    operation.stage == WorklistStage::PackedGridTailAdd || operation.stage == WorklistStage::PackedGridHalfDot ||
 			    operation.stage == WorklistStage::PackedGridInitializer || operation.stage == WorklistStage::PackedGridClamp ||
-			    operation.stage == WorklistStage::PackedGridRowCopy;
+			    operation.stage == WorklistStage::PackedGridRowCopy || operation.stage == WorklistStage::PackedGridD16Copy ||
+			    operation.stage == WorklistStage::PackedGridScalarCopy ||
+			    operation.stage == WorklistStage::PackedGridD16Accumulate;
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_PERMUTE_CONCAT)
 			const bool late_output = operation.stage == WorklistStage::PackedGridScatter ||
 			                         IsLatePackedGridStage(operation.stage);
@@ -3288,6 +4480,11 @@ public:
     defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 	bool HasReleasedEmptyVisibilityDraw(const NeoQueue::IndirectDraw& draw) const {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF)
+		if (Find5aafCompactEmpty(draw)) {
+			return true;
+		}
+#endif
 		return FindFoldedEmptyVisibilityRow(draw) || FindInheritedEmptyVisibilityRow(draw);
 	}
 #endif
@@ -3296,6 +4493,13 @@ public:
 		const auto overlaps = [&](uint64_t address, size_t bytes) {
 			return AliasesPlannedTarget(address, bytes) || AliasesRawWrite(address, bytes, m_completed_raw_write_count);
 		};
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+		std::erase_if(g_visibility_indexed_receipts, [&](const auto& record) {
+			const auto& count = record.source.count;
+			const auto& remap = record.source.remap;
+			return overlaps(count.address, count.bytes) || overlaps(remap.address, remap.bytes);
+		});
+#endif
 		std::erase_if(g_world_visibility_compact, [&](const auto& record) {
 			return overlaps(record.args_address, sizeof(Pm4::DrawIndirectCommand)) ||
 			       overlaps(record.token_address, sizeof(uint32_t)) || overlaps(record.entry.address, record.entry.bytes);
@@ -3304,10 +4508,17 @@ public:
 			return overlaps(record.args_address, sizeof(Pm4::DrawIndirectCommand)) ||
 			       overlaps(record.token_address, sizeof(uint32_t)) || overlaps(record.entries.address, record.entries.bytes);
 		});
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF)
+		std::erase_if(g_world_visibility_compact_empty, [&](const auto& record) {
+			return overlaps(record.args_address, sizeof(Pm4::DrawIndirectCommand)) ||
+			       overlaps(record.token_address, sizeof(uint32_t));
+		});
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 		std::erase_if(g_world_visibility_folded_compact, [&](const auto& record) {
 			return overlaps(record.tag.args_address, sizeof(Pm4::DrawIndirectCommand)) ||
-			       overlaps(record.tag.address, sizeof(uint32_t)) || overlaps(record.entry.address, record.entry.bytes);
+			       overlaps(record.tag.address, sizeof(uint32_t)) ||
+			       (record.entry.bytes != 0u && overlaps(record.entry.address, record.entry.bytes));
 		});
 		std::erase_if(g_world_visibility_allocator_tags, [&](const auto& tag) {
 			return overlaps(tag.args_address, sizeof(Pm4::DrawIndirectCommand)) ||
@@ -3364,6 +4575,17 @@ public:
     defined(NEO_RENDERER_HAS_GUEST_SCENE_LIGHT) || defined(NEO_RENDERER_HAS_GUEST_SCENE_VOLUME) || \
     defined(NEO_RENDERER_HAS_GUEST_MESH_PREPARE)
 	bool Dispatch(const NeoQueue::DirectCompute& dispatch) {
+#if defined(NEO_RENDERER_HAS_GUEST_RGB10_CLEAR)
+		if (IsRgb10Clear(dispatch)) {
+			return DispatchRgb10Clear(dispatch);
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_STENCIL_MATERIAL) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT) && \
+    defined(NEO_RENDERER_HAS_GUEST_DEPTH_RECTANGLE)
+		if (IsWorldMaterialResolve(dispatch)) {
+			return DispatchWorldMaterialResolve(dispatch);
+		}
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_HDR_DISPATCH_ARGS) && defined(NEO_RENDERER_HAS_GUEST_BB3B) && \
     defined(NEO_RENDERER_HAS_GUEST_CULL) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 		if (m_next_hdr_args < m_hdr_args.size() && m_hdr_args[m_next_hdr_args].dispatch == &dispatch) {
@@ -3405,6 +4627,19 @@ public:
 		if ((m_next_worklist < m_worklists.size() && m_worklists[m_next_worklist].dispatch == &dispatch) ||
 		    GetWorklistStage(dispatch)) {
 			return DispatchWorklist(dispatch);
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+		if (m_prepared_tile_list_initializer && m_prepared_tile_list_initializer->dispatch == &dispatch) {
+			return DispatchTileListInitializer(dispatch);
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL) && \
+    defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP)
+		if (m_prepared_tile_list_raster_setup && m_prepared_tile_list_raster_setup->dispatch == &dispatch) {
+			return DispatchTileListRasterSetup();
 		}
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST)
@@ -3502,6 +4737,91 @@ public:
 	}
 #endif
 
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+	const NeoVisibility::PublishedIndexedInstanceReceipt* FindIndexedInstanceReceipt(
+	    const NeoQueue::IndexedIndirectDraw& draw, const Pm4::DrawIndexedIndirectCommand& args) const {
+		const auto count_address = draw.args_guest_va + offsetof(Pm4::DrawIndexedIndirectCommand, instance_count);
+		const auto found = std::ranges::find_if(g_visibility_indexed_receipts, [&](const auto& record) {
+			return record.source.count.address == count_address && record.source.instances == args.instance_count &&
+			       record.generation == g_visibility_indexed_generation;
+		});
+		if (found == g_visibility_indexed_receipts.end() || args.first_instance != 0u) {
+			return nullptr;
+		}
+		using namespace Pm4;
+		const auto local_low = draw.draw.shader.Value(SPI_SHADER_USER_DATA_GS_0 + 4u);
+		const auto local_high = draw.draw.shader.Value(SPI_SHADER_USER_DATA_GS_0 + 5u);
+		if (!local_low || !local_high || (*local_low & 7u) || *local_high > 0xffffu) {
+			return nullptr;
+		}
+		const auto local = NeoPm4::DecodeAddress(*local_low, *local_high);
+		ShaderBufferResource remap {};
+		const auto& source = found->source.remap;
+		std::array<uint32_t, NeoVisibility::IndexedInstanceLimit> words {};
+		const auto reached = std::span(words).first(found->source.instances);
+		if (local == 0u || !ReadOrderedCullMemory(local + 0x60u, &remap, sizeof(remap)) ||
+		    remap.Base48() != source.address || remap.Stride() != sizeof(uint32_t) ||
+		    remap.NumRecords() < args.instance_count || remap.fields[3] != 0x5204u ||
+		    source.bytes != reached.size_bytes() ||
+		    AliasesRawWrite(source.address, source.bytes, m_completed_raw_write_count) ||
+		    AliasesRawWrite(count_address, sizeof(uint32_t), m_completed_raw_write_count) ||
+		    !ReadOrderedCullMemory(source.address, reached.data(), reached.size_bytes()) ||
+		    !std::ranges::equal(reached, std::span(found->remap_words).first(reached.size()))) {
+			return nullptr;
+		}
+		return &*found;
+	}
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+	bool DrawIndexedWorld(const NeoQueue::IndexedIndirectDraw& indexed, const Pm4::DrawIndexedIndirectCommand& args,
+	                      IndexedWorldRaster profile) {
+		const auto& draw = indexed.draw;
+		const auto view = NeoWorldMrt::Decode(draw, false, false, false, profile.raster);
+		const auto* receipt = FindIndexedInstanceReceipt(indexed, args);
+		if (!view || args.index_count != profile.index_count || args.instance_count != 3u || args.first_index != 0u ||
+		    args.vertex_offset != 0 || args.first_instance != 0u || !receipt || indexed.index_capacity != profile.index_count ||
+		    !m_pending_color_replacements.empty()) {
+			m_error = "native indexed world needs its checked raster, index capacity and retired instance rows";
+			return false;
+		}
+		const auto programs = GetWorldPrograms(draw, *view);
+		const auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, programs.gs_words);
+		const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, programs.ps_words);
+		if (!gs || !ps) {
+			m_error = "native indexed world lost its checked shader pair";
+			return false;
+		}
+		WorldMrtInputs world {};
+		WorldMrtInputs::IndexedReplay replay {};
+		replay.indices.resize(size_t {profile.index_count} * sizeof(uint16_t));
+		const auto index = indexed.index_guest_va;
+		const auto& collected = receipt->source.remap;
+		if (AliasesEarlierWrite(index, replay.indices.size()) || AliasesPlannedTarget(index, replay.indices.size()) ||
+		    std::ranges::any_of(view->Ranges(), [&](const auto& range) {
+			    return TargetsOverlap(index, replay.indices.size(), range.address, range.bytes);
+		    }) ||
+		    !ReadOrderedCullMemory(index, replay.indices.data(), replay.indices.size())) {
+			m_error = "native indexed world lost its original U16 index storage";
+			return false;
+		}
+		if (const auto* error = PrepareWorldInputs(draw, *view, *gs, *ps, {}, world)) {
+			m_error = error;
+			return false;
+		}
+		auto& request = replay.request;
+		request.struct_size = sizeof(request);
+		request.arguments[0] = args.index_count;
+		request.arguments[1] = args.instance_count;
+		std::ranges::copy(std::span(world.request.gs_user_data).first<8>(), request.gs_user_data);
+		std::ranges::copy(std::span(world.request.ps_user_data).first<8>(), request.ps_user_data);
+		request.remap = {collected.address, collected.bytes};
+		std::ranges::copy(std::span(receipt->remap_words).first<3>(), replay.remap_words.begin());
+		world.indexed_replay = std::move(replay);
+		return DrawWorldMrt(world, *gs, *ps, {args.index_count, args.instance_count, 0u, 0u}, draw.location);
+	}
+#endif
+
 	bool DrawIndexedIndirect(const NeoQueue::IndexedIndirectDraw& draw) {
 		// The graphics worker executes this callback after earlier operations and without pumping ACE.
 		m_failed_indexed_indirect_args.reset();
@@ -3520,8 +4840,20 @@ public:
 		}
 		if (args.index_count != 0u && args.instance_count != 0u) {
 			m_failed_indexed_indirect_args = args;
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+			if (const auto* receipt = FindIndexedInstanceReceipt(draw, args)) {
+				LogNeoVerbose("Neo guest matched {} indexed instances to retired ACE shader {:016x}, generation {}\n",
+				              receipt->source.instances, receipt->source.producer, receipt->generation);
+			}
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_DEPTH_RECTANGLE)
 			CaptureWorldRasterBacking(draw.draw, true, {}, 3u);
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+			if (const auto profile = GetIndexedWorldRaster(draw.draw);
+			    profile && args.index_count == profile->index_count && args.instance_count == 3u) {
+				return DrawIndexedWorld(draw, args, *profile);
+			}
 #endif
 			m_error = fmt::format(
 			    "native indexed indirect raster is unsupported for ordered arguments [{}, {}, {}, {}, {}]",
@@ -3595,6 +4927,15 @@ public:
 				}
 			}
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+			if (prepared.compact_empty_generation &&
+			    (*prepared.compact_empty_generation != g_world_visibility_compact_generation ||
+			     !Find5aafCompactEmpty(indirect))) {
+				m_error = "native 5AAF draw lost its released empty compact row";
+				return false;
+			}
+#endif
+
 			LogNeoVerbose("Neo guest consumed zero-vertex native indirect draw at {:#x}\n",
 			              indirect.args_guest_va);
 			return true;
@@ -3628,6 +4969,11 @@ public:
 		const auto prepared = std::span(m_indirect_points).subspan(m_next_indirect_point);
 		if (std::ranges::any_of(prepared.first(std::min(prepared.size(), operations.size())),
 		                        [](const auto& entry) {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+				                        if (entry.compact_empty_generation) {
+					                        return true;
+				                        }
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 			                        return entry.world.has_value() || entry.inherited_visibility_generation.has_value() ||
 			                               entry.folded_empty_generation.has_value();
@@ -4098,6 +5444,13 @@ public:
 			}
 		}
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+		if (m_tile_list_initializers && m_tile_list_pitch_write_index &&
+		    SameTileListUpload(copy, m_tile_list_initializers->upload)) {
+			m_tile_list_pitch_dma_completed = true;
+		}
+#endif
 		LogNeoVerbose("Neo guest copied {} DMA bytes from {:#x} to {:#x}\n", copy.bytes,
 		              copy.source, copy.destination);
 		return true;
@@ -4334,11 +5687,21 @@ private:
 	struct WorldMrtInputs {
 		NeoWorldMrt::Attachments attachments;
 		NeoGuestWorldMrtRequest request {};
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+		struct IndexedReplay {
+			NeoGuestWorldMrtIndexedRequest request;
+			std::vector<uint8_t> indices;
+			std::array<uint32_t, 3> remap_words;
+		};
+#endif
 		size_t first_unretired_write = 0;
 		size_t write_index = 0;
 		std::array<bool, NeoWorldMrt::MaxColors> expanded_colors {};
 		bool reads_zero_depth = false;
 		bool reads_stencil_clear = false;
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+		std::optional<IndexedReplay> indexed_replay;
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 		std::optional<PublishedVisibilityCompactList> indexed_visibility;
 		uint64_t indexed_visibility_generation = 0;
@@ -4391,6 +5754,9 @@ private:
 			uint64_t htile;
 			size_t write_index;
 			std::vector<Snapshot> inputs;
+#if defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+			std::optional<NeoGuestDepthAtlasTableRequest> table_request;
+#endif
 		};
 		std::optional<DepthAtlas> depth_atlas;
 #endif
@@ -4401,6 +5767,7 @@ private:
 		struct TileListColor {
 			NeoWorldMrt::Attachments attachments;
 			size_t write_index;
+			bool expanded_color;
 			std::unique_ptr<NeoGuestTileListColorPlan, decltype(&neo_renderer_destroy_guest_tile_list_color)> plan;
 		};
 		std::optional<TileListColor> tile_list_color;
@@ -4537,6 +5904,7 @@ private:
 		NeoGuestBufferRange range;
 		size_t write_index;
 		bool follows_zero_htile_clear;
+		std::optional<size_t> follows_world_depth_write;
 #if defined(NEO_RENDERER_HAS_GUEST_DEPTH_PREFIX_INIT)
 		std::optional<DepthPrefixInputs> depth_prefix;
 #endif
@@ -4637,7 +6005,7 @@ private:
 		PackedGridCopy, PackedGridScatter,
 		PackedGridPermute, PackedGridMultiplyPermuted, PackedGridElementAddPermuted, PackedGridConcat,
 		PackedGridFinalPermute, PackedGridInitializer, PackedGridClamp, PackedGridRowCopy, PackedGridConcatVector,
-		PackedGridTailAdd, TileListArguments,
+		PackedGridTailAdd, TileListArguments, PackedGridHalfDot, PackedGridD16Copy, PackedGridScalarCopy, PackedGridD16Accumulate,
 	};
 	static constexpr uint64_t TileListArgumentsHash = 0x7163e8e80da3e373ull;
 	static constexpr std::array TileListArgumentOffsets {0u, 0x20u};
@@ -4666,6 +6034,32 @@ private:
 	};
 #endif
 
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+	struct PreparedTileListInitializer {
+		const NeoQueue::DirectCompute* dispatch;
+		TileListInitializer kind;
+		size_t write_index;
+		std::array<NeoGuestBufferRange, 5> ranges {};
+		std::unique_ptr<NeoGuestTileListSetupPlan, decltype(&neo_renderer_destroy_guest_tile_list_setup)> setup {
+		    nullptr, neo_renderer_destroy_guest_tile_list_setup};
+		std::unique_ptr<NeoGuestTileListClearPlan, decltype(&neo_renderer_destroy_guest_tile_list_clear)> clear {
+		    nullptr, neo_renderer_destroy_guest_tile_list_clear};
+	};
+	struct RetiredTileListSetup {
+		std::array<NeoGuestBufferRange, 5> ranges;
+		size_t write_begin, write_end;
+	};
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP)
+	struct PreparedTileListRasterSetup {
+		const NeoQueue::DirectCompute* dispatch;
+		std::array<NeoGuestBufferRange, 3> ranges {};
+		std::unique_ptr<NeoGuestTileListRasterSetupPlan, decltype(&neo_renderer_destroy_guest_tile_list_raster_setup)> plan {
+		    nullptr, neo_renderer_destroy_guest_tile_list_raster_setup};
+	};
+#endif
+#endif
+
 #if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST)
 	using TileListPlan = std::unique_ptr<NeoGuestTileListPlan, decltype(&neo_renderer_destroy_guest_tile_list)>;
 	struct PreparedTileList {
@@ -4684,7 +6078,7 @@ private:
 #endif
 
 #if defined(NEO_RENDERER_HAS_GUEST_CULL)
-	enum class IndirectCullProfile { StaticTransforms, Clustered, ZeroGroupsOnly };
+	enum class IndirectCullProfile { StaticTransforms, StaticPlanes, Clustered, ClusterPlanes, ZeroGroupsOnly };
 
 	struct PreparedIndirectCull {
 		const NeoQueue::IndirectCompute* dispatch;
@@ -4733,6 +6127,9 @@ private:
 		bool zero_vertices_only = false;
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
 		std::optional<PreparedWorldIndirect> world;
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+		std::optional<uint64_t> compact_empty_generation;
+#endif
 		std::optional<std::array<uint32_t, 4>> standalone_args;
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 		std::optional<uint64_t> inherited_visibility_generation;
@@ -4830,12 +6227,37 @@ private:
 
 #if defined(NEO_RENDERER_HAS_GUEST_LUT) || defined(NEO_RENDERER_HAS_GUEST_CURVE) || \
     defined(NEO_RENDERER_HAS_GUEST_DEPTH_PYRAMID) || defined(NEO_RENDERER_HAS_GUEST_MULTI_IMAGE_CLEAR) || \
-    defined(NEO_RENDERER_HAS_GUEST_RECIPROCAL) || defined(NEO_RENDERER_HAS_GUEST_VOLUME)
+    defined(NEO_RENDERER_HAS_GUEST_RECIPROCAL) || defined(NEO_RENDERER_HAS_GUEST_VOLUME) || \
+    defined(NEO_RENDERER_HAS_GUEST_STENCIL_MATERIAL) || defined(NEO_RENDERER_HAS_GUEST_RGB10_CLEAR)
 	struct ComputeSnapshot {
 		uint64_t             address = 0;
 		std::vector<uint8_t> bytes;
 
 		NeoGuestReadRange Range() const { return {address, bytes.data(), bytes.size()}; }
+	};
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_RGB10_CLEAR)
+	struct PreparedRgb10Clear {
+		const NeoQueue::DirectCompute* dispatch;
+		NeoGuestImageOpRequest request;
+		GuestShaderProgram program;
+		std::array<ComputeSnapshot, 2> inputs {};
+		NeoGuestBufferRange destination {};
+	};
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_STENCIL_MATERIAL) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT) && \
+    defined(NEO_RENDERER_HAS_GUEST_DEPTH_RECTANGLE)
+	struct PreparedWorldMaterialResolve {
+		const NeoQueue::DirectCompute* dispatch;
+		NeoGuestImageOpRequest request;
+		GuestShaderProgram program;
+		NeoGuestStencilMaterialViews views {};
+		std::vector<ComputeSnapshot> inputs;
+		std::array<size_t, 4> color_history_slots {};
+		std::array<bool, 4> cleared_colors {};
+		size_t write_index = 0;
 	};
 #endif
 
@@ -5222,6 +6644,15 @@ private:
 			m_hdr_rect_uploads.push_back({&copy, m_earlier_writes.size()});
 		}
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+		if (m_tile_list_initializers && SameTileListUpload(copy, m_tile_list_initializers->upload)) {
+			if (m_tile_list_pitch_write_index) {
+				return "native tile-list initializer repeats its ordered DMA upload";
+			}
+			m_tile_list_pitch_write_index = m_earlier_writes.size();
+		}
+#endif
 		m_earlier_writes.push_back({copy.destination, copy.bytes});
 		return nullptr;
 	}
@@ -5479,14 +6910,25 @@ private:
 		    fills_with(0x10101010u);
 		const bool stencil_clear = counts[0] == 0x3c000u && fills_with(0x07070707u);
 		const bool expanded = counts[0] == 0x100u && fills_with(0xffffffffu);
-		const bool depth_atlas_htile = counts[0] == 0x800u && fills_with(0xfffffff0u);
+		const bool large_fill = counts[0] == NeoDccResources::LargeFillInvocations;
+		const bool extended_depth_atlas_fill = counts[0] == 0x4000u;
+		const bool depth_atlas_htile = (counts[0] == 0x800u || extended_depth_atlas_fill) && fills_with(0xfffffff0u);
 		const bool raw_metadata_fill = counts[0] == 0xf00u && fills_with(0x40404040u);
-		if (!zero_fill && !nonzero_clear && !stencil_clear && !expanded && !depth_atlas_htile &&
-		    !raw_metadata_fill) {
+		if (large_fill ? !fills_with(0xffffffffu)
+		               : !zero_fill && !nonzero_clear && !stencil_clear && !expanded &&
+		                     !depth_atlas_htile && !raw_metadata_fill) {
 			return "guest DCC inline fill pattern differs from the audited profiles";
 		}
 		const auto address = fill->destination.address;
 		const auto bytes = fill->destination.bytes;
+		if (large_fill &&
+		    ((address & 0xffffu) != 0u || AliasesPlannedTarget(address, bytes) ||
+		     VideoOut::VideoOutNeoOverlapsRegisteredBuffer(address, bytes) ||
+		     std::ranges::any_of(g_live_frames, [&](const auto& entry) {
+			     return TargetOverlapsRange(entry.first, entry.second, address, bytes);
+		     }))) {
+			return "guest large inline fill needs a disjoint 64 KiB-aligned destination";
+		}
 		if (raw_metadata_fill &&
 		    ((address & 0xfffu) != 0 || VideoOut::VideoOutNeoOverlapsRegisteredBuffer(address, bytes) ||
 		     std::ranges::any_of(g_live_frames, [&](const auto& entry) {
@@ -5494,8 +6936,9 @@ private:
 		     }))) {
 			return "raw DCC fill overlaps a retained target or has an unaligned destination";
 		}
+		const auto depth_atlas_alignment = extended_depth_atlas_fill ? 0x10000u : 0x8000u;
 		if (depth_atlas_htile &&
-		    ((address & (0x8000u - 1u)) != 0 || VideoOut::VideoOutNeoOverlapsRegisteredBuffer(address, bytes) ||
+		    ((address & (depth_atlas_alignment - 1u)) != 0 || VideoOut::VideoOutNeoOverlapsRegisteredBuffer(address, bytes) ||
 		     std::ranges::any_of(g_live_frames, [&](const auto& entry) {
 			     return TargetOverlapsRange(entry.first, entry.second, address, bytes);
 		     }))) {
@@ -5932,6 +7375,7 @@ private:
 #endif
 		size_t first_write = 0;
 		bool follows_zero_htile_clear = false;
+		std::optional<size_t> follows_world_depth_write;
 		// Exact repeats are ordered on the same range. HTILE reads the bytes
 		// published by the earlier operation when this dispatch executes. Its
 		// verified shader consumes only U0–U4, leaving later register words stale.
@@ -5948,6 +7392,10 @@ private:
 				// The checked HTILE update preserves a wholly zero preimage.
 				follows_zero_htile_clear = kind == BufferOperation::HtileUpdate &&
 				    writer.follows_zero_htile_clear && !AliasesRawWrite(range.address, range.bytes, first_write);
+				if (kind == BufferOperation::HtileUpdate && writer.follows_world_depth_write &&
+				    !AliasesRawWrite(range.address, range.bytes, first_write)) {
+					follows_world_depth_write = writer.follows_world_depth_write;
+				}
 			}
 			break;
 		}
@@ -5964,6 +7412,17 @@ private:
 				first_write = std::max(first_write, m_point_depth_planes->htile_write_index + 1u);
 			}
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+			if (m_completed_world_depth_write) {
+				const auto index = *m_completed_world_depth_write + 2u;
+				const std::array metadata {NeoWorldMrt::Range {range.address, range.bytes}};
+				if (HasCurrentWorldWrites(metadata, index)) {
+					first_write = std::max(first_write, index + 1u);
+					follows_zero_htile_clear = false;
+					follows_world_depth_write = m_completed_world_depth_write;
+				}
+			}
+#endif
 		}
 #endif
 		auto normal = m_pending_color_replacements.end();
@@ -5974,6 +7433,7 @@ private:
 			// The ordered update reads the zero preimage published by the exact fill.
 			first_write = PreviousDccWrite(range.address, range.bytes)->write_index + 1u;
 			follows_zero_htile_clear = true;
+			follows_world_depth_write.reset();
 		}
 #endif
 		if (kind == BufferOperation::SparseClear && range.bytes == NormalMip3SparseBytes &&
@@ -6002,7 +7462,7 @@ private:
 			return "native buffer operation destination aliases a producer or lacks a checked mapping";
 		}
 		m_buffer_operations.push_back({&dispatch, kind, request, std::move(*program), range,
-		                               m_earlier_writes.size(), follows_zero_htile_clear,
+		                               m_earlier_writes.size(), follows_zero_htile_clear, follows_world_depth_write,
 #if defined(NEO_RENDERER_HAS_GUEST_DEPTH_PREFIX_INIT)
 		                               std::move(depth_prefix),
 #endif
@@ -6153,7 +7613,7 @@ private:
 		static constexpr std::array profiles {
 		    StreamSkinProfile {0x402c0103u, 448u, 0x21b8328405933e17ull, 256u, 8u},
 		    StreamSkinProfile {0x402c0144u, 980u, 0xed26cbe65641198bull, 256u, 8u},
-		    StreamSkinProfile {0x402c0145u, 1136u, 0x330912b3cbbafa3full, 118u},
+		    StreamSkinProfile {0x402c0145u, 1136u, 0x330912b3cbbafa3full},
 		    StreamSkinProfile {0x402c0146u, 1704u, 0x1e78cde03ccbe58dull},
 		    StreamSkinProfile {0x402c0147u, 2424u, 0xf462495b98ccd9edull},
 		    StreamSkinProfile {.rsrc1 = 0x402c0147u, .words = 1868u, .hash = 0x37d22444fcd4979eull,
@@ -6527,8 +7987,13 @@ private:
 #else
 		const bool scalar_permute = false;
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_D16_COPY)
+		const bool external_permute = counts[0] == 242u && dispatch.launch.initiator == 0x41u;
+#else
+		const bool external_permute = false;
+#endif
 		const bool permute = dispatch.rsrc1 == 0x402c00c1u && counts[1] == 1u && counts[2] == 1u &&
-		                     (scalar_permute || counts[0] == 19u || counts[0] == 21u);
+		                     (scalar_permute || external_permute || counts[0] == 19u || counts[0] == 21u);
 		const bool concat = dispatch.rsrc1 == 0x402c0101u && counts == std::array {15u, 1u, 1u};
 		const bool vector_concat = dispatch.rsrc1 == 0x402c00c0u && counts == std::array {1u, 1u, 1u};
 		if (!permute && !concat && !vector_concat) {
@@ -6582,6 +8047,59 @@ private:
 #endif
 
 	static constexpr uint64_t PackedGridTailAddHash = 0xd8e7e2eb4c5bb9ddull;
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_HALF_DOT)
+	static constexpr uint64_t PackedGridHalfDotHash = 0x3e13c38ccf5af7c5ull;
+	static constexpr size_t PackedGridHalfDotWords = 320u;
+
+	static bool IsPackedGridHalfDot(const NeoQueue::DirectCompute& dispatch) {
+		if (!dispatch.program_guest_va || dispatch.rsrc1 != 0x402c00c2u ||
+		    dispatch.rsrc2 != 0x84u || dispatch.rsrc3 != 0u ||
+		    dispatch.thread_registers != std::array<std::optional<uint32_t>, 3> {256u, 1u, 1u} ||
+		    dispatch.launch.counts[1] != 1u || dispatch.launch.counts[2] != 1u ||
+		    std::ranges::any_of(dispatch.start, [](auto start) { return start.value_or(0u) != 0u; })) {
+			return false;
+		}
+		const auto code = ShaderCopyGuestProgram(*dispatch.program_guest_va, PackedGridHalfDotWords);
+		return code && code->type == Prospero::ShaderBinaryType::kCs && code->scratch_size_dwords == 0u &&
+		       code->words.size() == PackedGridHalfDotWords && code->hash == PackedGridHalfDotHash;
+	}
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_D16_COPY)
+	static constexpr uint64_t PackedGridD16CopyHash = 0x53874440d24c1d96ull;
+
+	static constexpr uint64_t PackedGridScalarCopyHash = 0xf6d95e7d226e6635ull;
+
+	static constexpr uint64_t PackedGridD16AccumulateHash = 0x79dd8c909946f56aull;
+
+	static std::optional<WorklistStage> GetPackedGridD16Stage(const NeoQueue::DirectCompute& dispatch) {
+		if (!dispatch.program_guest_va ||
+		    dispatch.rsrc2 != 0x84u || dispatch.rsrc3 != 0u ||
+		    dispatch.thread_registers != std::array<std::optional<uint32_t>, 3> {64u, 1u, 1u} ||
+		    dispatch.launch.counts[1] != 1u || dispatch.launch.counts[2] != 1u ||
+		    dispatch.launch.counts[0] == 0u || dispatch.launch.counts[0] > 8u ||
+		    std::ranges::any_of(dispatch.start, [](auto start) { return start.value_or(0u) != 0u; })) {
+			return std::nullopt;
+		}
+		const bool scalar = dispatch.rsrc1 == 0x402c0081u && dispatch.launch.counts[0] == 8u;
+		const bool accumulate = dispatch.rsrc1 == 0x402c0082u && dispatch.launch.counts[0] == 8u;
+		if (!scalar && !accumulate && dispatch.rsrc1 != 0x402c0040u) {
+			return std::nullopt;
+		}
+		const size_t words = accumulate ? 164u : scalar ? 132u : 32u;
+		const uint64_t hash = accumulate ? PackedGridD16AccumulateHash :
+		                      scalar ? PackedGridScalarCopyHash : PackedGridD16CopyHash;
+		const auto code = ShaderCopyGuestProgram(*dispatch.program_guest_va, words);
+		if (!code || code->type != Prospero::ShaderBinaryType::kCs || code->scratch_size_dwords != 0u ||
+		    code->words.size() != words || code->hash != hash) {
+			return std::nullopt;
+		}
+		if (accumulate) {
+			return WorklistStage::PackedGridD16Accumulate;
+		}
+		return scalar ? WorklistStage::PackedGridScalarCopy : WorklistStage::PackedGridD16Copy;
+	}
+#endif
 
 	static std::optional<WorklistStage> GetWorklistStage(const NeoQueue::DirectCompute& dispatch) {
 		if (dispatch.launch.initiator != 0x41u) {
@@ -6625,7 +8143,8 @@ private:
 		if (dispatch.rsrc1 == 0x402c0041u && dispatch.rsrc2 == 0x84u &&
 		    dispatch.thread_registers[0] == 64u && dispatch.thread_registers[1] == 1u) {
 			if (dispatch.program_guest_va && dispatch.rsrc3 == 0u && dispatch.thread_registers[2] == 1u &&
-			    dispatch.launch.counts == std::array {1u, 1u, 1u} &&
+			    (dispatch.launch.counts == std::array {1u, 1u, 1u} ||
+			     dispatch.launch.counts == std::array {8u, 1u, 1u}) &&
 			    std::ranges::all_of(dispatch.start, [](auto start) { return start.value_or(0u) == 0u; })) {
 				const auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, 36u);
 				if (program && program->type == Prospero::ShaderBinaryType::kCs &&
@@ -6661,6 +8180,16 @@ private:
 			return permute;
 		}
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_HALF_DOT)
+		if (IsPackedGridHalfDot(dispatch)) {
+			return WorklistStage::PackedGridHalfDot;
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_D16_COPY)
+		if (const auto copy = GetPackedGridD16Stage(dispatch)) {
+			return copy;
+		}
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_TRANSFORM)
 		return GetPackedGridTransformStage(dispatch);
 #else
@@ -6693,7 +8222,8 @@ private:
 		    Layout {512, 56, 36, 0, 0b100}, Layout {336, 56, 28, 0, 0b100},
 		    Layout {492, 120, 24, 0, 0b1100, 0}, Layout {44, 40, 32, 0, 0b10, 0},
 		    Layout {164, 40, 32, 0, 0b10}, Layout {128, 56, 36, 0, 0b100},
-		    Layout {36, 40, 12, 0, 0b10}, Layout {16, 32, 0, 0, 0b11},
+		    Layout {36, 40, 12, 0, 0b10}, Layout {16, 32, 0, 0, 0b11}, Layout {320, 56, 32, 0, 0b100},
+		    Layout {32, 40, 12, 0, 0b10}, Layout {132, 40, 12, 0, 0b10}, Layout {164, 40, 12, 0, 0b10},
 		};
 		auto [words, srt_bytes, constants_bytes, root_slot, write_mask, scalar_pointer_offset] =
 		    layouts[static_cast<size_t>(stage)];
@@ -6843,6 +8373,59 @@ private:
 			return "native tile-list argument initializer returned an invalid pair of buffer windows";
 		}
 		constexpr auto* MissingProducer = "native packed-grid operation requires the exact earlier producer";
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_HALF_DOT)
+		if (stage == WorklistStage::PackedGridHalfDot) {
+			if (ranges.size() != 3u || AliasesEarlierWrite(ranges[1].address, ranges[1].bytes)) {
+				return MissingProducer;
+			}
+			const auto* vector = FindPackedGridProducer(
+			    ranges[0], WorklistStage::PackedGridRowCopy, PackedGridRowCopyHash, true);
+			// The preceding clear owns the whole padded cell, including the final partial vector.
+			const NeoGuestBufferRange cleared {ranges[2].address, (ranges[2].bytes + 15u) & ~uint64_t {15u}};
+			const auto* clear = FindPackedGridProducer(
+			    cleared, WorklistStage::Initialize, 0xce20f2fa9e769eb4ull, true);
+			if (!vector || !clear || vector->write_index >= m_completed_raw_write_count ||
+			    clear->write_index >= m_completed_raw_write_count) {
+				return MissingProducer;
+			}
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_D16_COPY)
+		if (stage == WorklistStage::PackedGridD16Copy || stage == WorklistStage::PackedGridScalarCopy) {
+			if (ranges.size() != 2u ||
+			    AliasesRawWrite(ranges[1].address, ranges[1].bytes, m_completed_raw_write_count)) {
+				return MissingProducer;
+			}
+			const auto& input = ranges[0];
+			const auto completed = std::span(m_worklists).first(m_next_worklist) | std::views::reverse;
+			const auto producer = std::ranges::find_if(completed, [&](const auto& prior) {
+				if (prior.stage != WorklistStage::PackedGridHalfDot || prior.program.hash != PackedGridHalfDotHash) {
+					return false;
+				}
+				const auto& output = prior.views.ranges[2];
+				return input.bytes <= output.bytes && input.address >= output.address &&
+				       input.address - output.address <= output.bytes - input.bytes;
+			});
+			if (producer == completed.end() || producer->write_index >= m_completed_raw_write_count ||
+			    AliasesRawWrite(input.address, input.bytes, producer->write_index + 1u)) {
+				return MissingProducer;
+			}
+		}
+		if (stage == WorklistStage::PackedGridD16Accumulate) {
+			if (ranges.size() != 2u) {
+				return MissingProducer;
+			}
+			const NeoGuestBufferRange reduced {ranges[0].address, (ranges[0].bytes + 7u) & ~uint64_t {7u}};
+			const auto* source = FindPackedGridProducer(
+			    reduced, WorklistStage::PackedGridReduce, 0x76599ca9ad288e0full, true);
+			const auto* destination = FindPackedGridProducer(
+			    ranges[1], WorklistStage::PackedGridScalarCopy, PackedGridScalarCopyHash, true);
+			if (!source || !destination || source->write_index >= m_completed_raw_write_count ||
+			    destination->write_index >= m_completed_raw_write_count) {
+				return MissingProducer;
+			}
+		}
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID)
 		if (stage == WorklistStage::PackedGridTailAdd &&
 		    (ranges.size() != 2u || std::ranges::any_of(ranges, [&](const auto& range) {
@@ -6850,6 +8433,18 @@ private:
 		    }))) {
 			return "native packed-grid tail add requires ordered source and destination data";
 		}
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_D16_COPY)
+		if (stage == WorklistStage::PackedGridTailAdd && prepared.request.groups[0] == 8u) {
+			const auto* source = FindPackedGridProducer(
+			    ranges[0], WorklistStage::PackedGridReduce, 0x10a2f8020467e56full, true);
+			const auto* destination = FindPackedGridProducer(
+			    ranges[1], WorklistStage::PackedGridD16Copy, PackedGridD16CopyHash, true);
+			if (!source || !destination || source->write_index >= m_completed_raw_write_count ||
+			    destination->write_index >= m_completed_raw_write_count) {
+				return MissingProducer;
+			}
+		}
+#endif
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_INITIALIZER)
 		if (stage == WorklistStage::PackedGridInitializer &&
@@ -7063,6 +8658,19 @@ private:
 		    !AliasesRawWrite(input.address, input.bytes, producer->write_index + 1u)) {
 			return true;
 		}
+		const auto tail_add = [](const PreparedWorklist& writer) {
+			return writer.stage == WorklistStage::PackedGridTailAdd && writer.program.hash == PackedGridTailAddHash &&
+			       writer.views.range_count == 2u && writer.write_mask == 0b10u;
+		};
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_D16_COPY)
+		const auto copied = std::ranges::find_if(latest, [&](const auto& writer) {
+			return writer.stage == WorklistStage::PackedGridD16Copy && writer.program.hash == PackedGridD16CopyHash &&
+			       writer.write_index < m_completed_raw_write_count && contains(writer.views.ranges[1]);
+		});
+		if (copied != latest.end() && HasOnlyRetiredPackedGridWrites(input, copied->write_index + 1u, tail_add)) {
+			return true;
+		}
+#endif
 		// The other measured feed is a retired zero range, optionally updated by D8E7.
 		const auto clear = std::ranges::find_if(latest, [&](const auto& writer) {
 			return writer.stage == WorklistStage::Initialize && writer.program.hash == 0xce20f2fa9e769eb4ull &&
@@ -7076,10 +8684,7 @@ private:
 		const auto& zero = clear->views.ranges[0];
 		const auto& raw = m_earlier_writes[clear->write_index];
 		return zero.address == raw.address && zero.bytes == raw.bytes &&
-		       HasOnlyRetiredPackedGridWrites(input, clear->write_index + 1u, [](const PreparedWorklist& writer) {
-			       return writer.stage == WorklistStage::PackedGridTailAdd && writer.program.hash == PackedGridTailAddHash &&
-			              writer.views.range_count == 2u && writer.write_mask == 0b10u;
-		       });
+		       HasOnlyRetiredPackedGridWrites(input, clear->write_index + 1u, tail_add);
 	}
 
 	bool HasOnlyRetiredPackedGridScratchWrites(const NeoGuestBufferRange& output) const {
@@ -7147,6 +8752,29 @@ private:
 			       !AliasesRawWrite(ranges[2].address, ranges[2].bytes, m_completed_raw_write_count);
 		}
 		if (prepared.stage == Stage::PackedGridPermute) {
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_D16_COPY)
+			if (prepared.request.groups[0] == 242u) {
+				constexpr size_t Rows = 0x3c66u;
+				constexpr size_t ValuesBytes = Rows * sizeof(uint16_t);
+				constexpr size_t FullSliceBytes = 0x78cu * sizeof(uint16_t);
+				constexpr size_t FullSlices = 7u;
+				if (ranges.size() != 3u || ranges[0].bytes != Rows * sizeof(uint32_t) ||
+				    ranges[1].bytes != ValuesBytes || ranges[2].bytes != ValuesBytes ||
+				    !immutable(ranges[0]) || !immutable(ranges[2])) {
+					return false;
+				}
+				const auto source = ranges[1].address;
+				for (size_t slice = 0; slice < FullSlices; ++slice) {
+					if (!retired({source + slice * FullSliceBytes, FullSliceBytes},
+					             Stage::PackedGridTailAdd, PackedGridTailAddHash)) {
+						return false;
+					}
+				}
+				constexpr size_t TailOffset = FullSlices * FullSliceBytes;
+				return retired({source + TailOffset, ValuesBytes - TailOffset},
+				               Stage::PackedGridD16Accumulate, PackedGridD16AccumulateHash) != nullptr;
+			}
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_INITIALIZER)
 			if (prepared.request.groups[0] == 7u) {
 				constexpr size_t Elements = 437u;
@@ -7312,6 +8940,18 @@ private:
 				writes[write_count++] = {range.address, bytes[i].data(), bytes[i].size()};
 			}
 		}
+#if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_PERMUTE_CONCAT)
+		if (prepared.stage == WorklistStage::PackedGridPermute && prepared.request.groups[0] == 242u) {
+			const std::array<NeoQueue::SnapshotRange, 4> ranges {{
+			    {srt.address, srt.size}, {constants.address, constants.size},
+			    {storage[0].address, storage[0].size}, {storage[1].address, storage[1].size},
+			}};
+			const std::array<std::span<const uint8_t>, 4> inputs {{
+			    {srt.bytes, srt.size}, {constants.bytes, constants.size}, bytes[0], bytes[1],
+			}};
+			CaptureNeoPackedGridPermutationInputs(ranges, inputs);
+		}
+#endif
 		const auto& code = prepared.program.words;
 		NeoError error {};
 		const auto status = neo_renderer_execute_guest_worklist(
@@ -7335,6 +8975,273 @@ private:
 		              prepared.request.rsrc1, prepared.request.rsrc2);
 		return true;
 	}
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+	bool TileListInitializerProtected(uint64_t address, size_t bytes) const {
+		return AliasesPlannedTarget(address, bytes) || VideoOut::VideoOutNeoOverlapsRegisteredBuffer(address, bytes) ||
+		       std::ranges::any_of(g_live_frames, [&](const auto& entry) {
+			       return TargetOverlapsRange(entry.first, entry.second, address, bytes);
+		       }) || std::ranges::any_of(m_tile_list_initializers->releases, [&](auto release) {
+			       return TargetsOverlap(address, bytes, release.address, release.bytes);
+		       });
+	}
+
+	bool TileListSetupCanWrite(size_t slot, NeoGuestBufferRange range) const {
+		const auto& first = m_first_tile_list_setup;
+		// The second 81DF reinitializes the same two argument tables and compact counter plane.
+		const bool replacement = m_next_tile_list_initializer == 2u && first &&
+		    (slot < 2u || slot == 4u) && first->ranges[slot].address == range.address &&
+		    first->ranges[slot].bytes == range.bytes && first->write_end <= m_completed_raw_write_count;
+		return std::ranges::none_of(m_earlier_writes, [&](const auto& write) {
+			if (!TargetsOverlap(range.address, range.bytes, write.address, write.bytes)) {
+				return false;
+			}
+			const auto index = static_cast<size_t>(&write - m_earlier_writes.data());
+			return !replacement || index < first->write_begin || index >= first->write_end;
+		});
+	}
+
+	const char* PrepareTileListInitializer(const NeoQueue::DirectCompute& dispatch, TileListInitializer kind) {
+		if (!m_tile_list_initializers || m_prepared_tile_list_initializer || !m_tile_list_pitch_dma_completed ||
+		    !m_tile_list_pitch_write_index || *m_tile_list_pitch_write_index >= m_completed_raw_write_count ||
+		    m_next_tile_list_initializer >= m_tile_list_initializers->dispatches.size() ||
+		    (m_next_tile_list_initializer % 2u == 0u) != (kind == TileListInitializer::Setup)) {
+			return "native tile-list initializer needs its ordered DMA and companion sequence";
+		}
+		const auto& checkpoint = *m_tile_list_initializers;
+		const auto& expected = checkpoint.dispatches[m_next_tile_list_initializer];
+		const auto& upload = m_earlier_writes[*m_tile_list_pitch_write_index];
+		const uint64_t pitch = checkpoint.upload.destination + TileListPitchOffset;
+		if (dispatch.program_guest_va != expected.program_guest_va || dispatch.user_sgprs != expected.user_sgprs ||
+		    upload.address != checkpoint.upload.destination || upload.bytes != checkpoint.upload.bytes ||
+		    AliasesRawWrite(pitch, TileListPitchBytes, *m_tile_list_pitch_write_index + 1u)) {
+			return "native tile-list initializer lost its retired pitch upload or launch";
+		}
+		const bool setup = kind == TileListInitializer::Setup;
+		const auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, setup ? 48u : 24u);
+		const auto root = NeoPm4::DecodeAddress(*dispatch.user_sgprs[2], *dispatch.user_sgprs[3]);
+		const auto root_bytes = setup ? 0x50u : 0x28u;
+		if (!program || program->hash != (setup ? 0x81df546d78a54892ull : 0x739c594b5b76b5e7ull) ||
+		    AliasesEarlierWrite(*dispatch.program_guest_va, program->words.size() * sizeof(uint32_t)) ||
+		    AliasesEarlierWrite(root, root_bytes) || TileListInitializerProtected(root, root_bytes) ||
+		    TileListInitializerProtected(pitch, TileListPitchBytes)) {
+			return "native tile-list initializer needs immutable shader and SRT backing";
+		}
+		struct ReadContext {
+			uint64_t root;
+			size_t root_bytes;
+			uint64_t pitch;
+			bool allow_pitch;
+		};
+		ReadContext snapshot {root, root_bytes, pitch, !setup};
+		const auto read = +[](void* opaque, uint64_t address, uint8_t* output, size_t bytes) -> int32_t {
+			const auto& context = *static_cast<const ReadContext*>(opaque);
+			if ((address == context.root && bytes == context.root_bytes) ||
+			    (context.allow_pitch && address == context.pitch && bytes == TileListPitchBytes)) {
+				return ReadOrderedCullMemory(address, output, bytes) ? 1 : 0;
+			}
+			return 0;
+		};
+		const auto request = MakeImageRequest(dispatch);
+		PreparedTileListInitializer prepared {&dispatch, kind, m_earlier_writes.size()};
+		NeoError error {};
+		int32_t status = NEO_RENDERER_INVALID_ARGUMENT;
+		if (setup) {
+			NeoGuestTileListSetupPlan* plan = nullptr;
+			status = neo_renderer_prepare_guest_tile_list_setup(&request, program->words.data(), program->words.size(),
+			    read, &snapshot, &plan, prepared.ranges.data(), error.data(), error.size());
+			prepared.setup.reset(plan);
+		} else {
+			NeoGuestTileListClearPlan* plan = nullptr;
+			status = neo_renderer_prepare_guest_tile_list_clear(&request, program->words.data(), program->words.size(),
+			    read, &snapshot, &plan, prepared.ranges.data(), error.data(), error.size());
+			prepared.clear.reset(plan);
+		}
+		if (status != NEO_RENDERER_OK || (!prepared.setup && !prepared.clear)) {
+			m_error = fmt::format("native tile-list initializer preflight failed ({}): {}", status, error.data());
+			return m_error.c_str();
+		}
+		const std::span<const size_t> sizes = setup ? std::span<const size_t>(TileListSetupOutputBytes)
+		                                          : std::span<const size_t>(TileListClearOutputBytes);
+		const auto ranges = std::span(prepared.ranges).first(sizes.size());
+		for (size_t slot = 0; slot < ranges.size(); ++slot) {
+			const auto& range = ranges[slot];
+			if (range.bytes != sizes[slot] || TileListInitializerProtected(range.address, range.bytes) ||
+			    TargetsOverlap(range.address, range.bytes, *dispatch.program_guest_va,
+			                   program->words.size() * sizeof(uint32_t)) ||
+			    !LibKernel::Memory::CheckGuestMemoryRange(range.address, range.bytes, true) ||
+			    (setup ? !TileListSetupCanWrite(slot, range) : AliasesRawWrite(range.address, range.bytes, 0u))) {
+				return "native tile-list initializer output aliases ordered inputs or lacks mapped backing";
+			}
+		}
+		VisitTileListInitializerWrites(kind, ranges, [&](size_t, uint64_t address, size_t, size_t bytes) {
+			m_earlier_writes.push_back({address, bytes});
+		});
+		m_prepared_tile_list_initializer.emplace(std::move(prepared));
+		return nullptr;
+	}
+
+	bool DispatchTileListInitializer(const NeoQueue::DirectCompute& dispatch) {
+		if (!m_prepared_tile_list_initializer || m_prepared_tile_list_initializer->dispatch != &dispatch) {
+			m_error = "native tile-list initializer is out of its admitted order";
+			return false;
+		}
+		auto& prepared = *m_prepared_tile_list_initializer;
+		const bool setup = prepared.kind == TileListInitializer::Setup;
+		const auto count = setup ? TileListSetupOutputBytes.size() : TileListClearOutputBytes.size();
+		const auto ranges = std::span(prepared.ranges).first(count);
+		std::array<std::vector<uint8_t>, 5> output;
+		std::array<NeoGuestWorklistBuffer, 5> storage {};
+		for (size_t slot = 0; slot < count; ++slot) {
+			const auto& range = ranges[slot];
+			output[slot].resize(range.bytes);
+			storage[slot] = {range.address, output[slot].data(), output[slot].size()};
+			if (setup && slot < 2u && !ReadOrderedCullMemory(range.address, output[slot].data(), output[slot].size())) {
+				m_error = "native tile-list setup lost its sparse argument preimage";
+				return false;
+			}
+		}
+		NeoError error {};
+		const auto status = setup
+		    ? neo_renderer_execute_guest_tile_list_setup(g_live_renderer.get(), prepared.setup.get(), storage.data(), count,
+		                                                error.data(), error.size())
+		    : neo_renderer_execute_guest_tile_list_clear(g_live_renderer.get(), prepared.clear.get(), storage[0].bytes,
+		          storage[0].size, storage[1].bytes, storage[1].size, error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native tile-list initializer failed ({}): {}", status, error.data());
+			return false;
+		}
+		std::vector<LibKernel::Memory::GuestMemoryWrite> writes;
+		VisitTileListInitializerWrites(prepared.kind, ranges, [&](size_t slot, uint64_t address, size_t offset, size_t bytes) {
+			writes.push_back({address, output[slot].data() + offset, bytes});
+		});
+		if (!LibKernel::Memory::TryCopyToGuestMemory(writes)) {
+			m_error = "native tile-list initializer lost its checked guest writeback";
+			return false;
+		}
+		if (m_next_tile_list_initializer == 0u) {
+			m_first_tile_list_setup = RetiredTileListSetup {
+			    prepared.ranges, prepared.write_index, prepared.write_index + writes.size()};
+		}
+		m_prepared_tile_list_initializer.reset();
+		++m_next_tile_list_initializer;
+		LogNeoVerbose("Neo guest completed native {} tile-list initializer and published {} exact write spans\n",
+		              setup ? "81DF" : "739C", writes.size());
+		return true;
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP)
+	const char* PrepareTileListRasterSetup(const NeoQueue::DirectCompute& dispatch) {
+		const auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, 80u);
+		const auto local = NeoPm4::DecodeAddress(*dispatch.user_sgprs[2], *dispatch.user_sgprs[3]);
+		std::array<uint32_t, 20> srt {};
+		const NeoGuestBufferRange code {*dispatch.program_guest_va, 80u * sizeof(uint32_t)};
+		const NeoGuestBufferRange table {local, sizeof(srt)};
+		const auto label = *m_tile_list_raster_setup_label;
+		const auto unowned = [&](NeoGuestBufferRange range) {
+			return !TileListInitializerProtected(range.address, range.bytes) &&
+			       !TargetsOverlap(range.address, range.bytes, label.address, label.bytes) &&
+			       !AliasesRawWrite(range.address, range.bytes, 0u);
+		};
+		if (!program || program->hash != 0x12a4c2d1d106bb48ull || !unowned(code) || !unowned(table) ||
+		    TargetsOverlap(code.address, code.bytes, table.address, table.bytes) ||
+		    !ReadOrderedCullMemory(table.address, srt.data(), table.bytes)) {
+			return "native tile-list raster setup needs immutable shader and SRT backing";
+		}
+		const auto viewport = NeoPm4::DecodeAddress(srt[0], srt[1] & 0xffffu);
+		std::array<uint32_t, 2> extent {};
+		const NeoGuestBufferRange viewport_size {viewport + 0x44u, sizeof(extent)};
+		if (srt[1] >> 16u != 1u || srt[2] != 0x120u || srt[3] != 0x30005004u ||
+		    !unowned(viewport_size) ||
+		    TargetsOverlap(viewport_size.address, viewport_size.bytes, code.address, code.bytes) ||
+		    TargetsOverlap(viewport_size.address, viewport_size.bytes, table.address, table.bytes) ||
+		    !ReadOrderedCullMemory(viewport_size.address, extent.data(), viewport_size.bytes)) {
+			return "native tile-list raster setup needs its immutable viewport extent";
+		}
+		struct ReadContext {
+			std::array<NeoGuestBufferRange, 2> ranges;
+			std::array<const void*, 2> data;
+		};
+		ReadContext context {{table, viewport_size}, {srt.data(), extent.data()}};
+		const auto read = +[](void* opaque, uint64_t address, uint8_t* output, size_t bytes) -> int32_t {
+			const auto& ctx = *static_cast<const ReadContext*>(opaque);
+			for (size_t i = 0; i < ctx.ranges.size(); ++i) {
+				if (ctx.ranges[i].address == address && ctx.ranges[i].bytes == bytes) {
+					std::memcpy(output, ctx.data[i], bytes);
+					return 1;
+				}
+			}
+			return 0;
+		};
+		const auto request = MakeImageRequest(dispatch);
+		PreparedTileListRasterSetup prepared {&dispatch};
+		NeoError error {};
+		NeoGuestTileListRasterSetupPlan* sealed = nullptr;
+		const auto status = neo_renderer_prepare_guest_tile_list_raster_setup(&request, program->words.data(),
+		    program->words.size(), read, &context, &sealed, prepared.ranges.data(), error.data(), error.size());
+		prepared.plan.reset(sealed);
+		if (status != NEO_RENDERER_OK || !prepared.plan) {
+			m_error = fmt::format("native tile-list raster setup preflight failed ({}): {}", status, error.data());
+			return m_error.c_str();
+		}
+		constexpr std::array<size_t, 3> Sizes {0x400u, 0xe1000u, 0x3c00u};
+		for (size_t slot = 0; slot < prepared.ranges.size(); ++slot) {
+			const auto range = prepared.ranges[slot];
+			if (range.bytes != Sizes[slot] || !unowned(range) ||
+			    !LibKernel::Memory::CheckGuestMemoryRange(range.address, range.bytes, true) ||
+			    std::ranges::any_of(std::array {code, table, viewport_size}, [&](auto input) {
+				    return TargetsOverlap(range.address, range.bytes, input.address, input.bytes);
+			    }) || std::ranges::any_of(std::span(prepared.ranges).first(slot), [&](auto prior) {
+				    return TargetsOverlap(range.address, range.bytes, prior.address, prior.bytes);
+			    })) {
+				return "native tile-list raster setup output aliases ordered data or lacks mapped backing";
+			}
+		}
+		for (const auto range: prepared.ranges) {
+			m_earlier_writes.push_back({range.address, range.bytes});
+		}
+		m_tile_list_raster_setup_label.reset();
+		m_prepared_tile_list_raster_setup.emplace(std::move(prepared));
+		return nullptr;
+	}
+
+	bool DispatchTileListRasterSetup() {
+		const auto& prepared = *m_prepared_tile_list_raster_setup;
+		std::array<std::vector<uint8_t>, 3> output;
+		std::array<NeoGuestWorklistBuffer, 3> storage;
+		for (size_t slot = 0; slot < storage.size(); ++slot) {
+			const auto range = prepared.ranges[slot];
+			output[slot].resize(range.bytes);
+			if (!ReadOrderedCullMemory(range.address, output[slot].data(), output[slot].size())) {
+				m_error = "native tile-list raster setup lost its ordered output preimage";
+				return false;
+			}
+			storage[slot] = {range.address, output[slot].data(), output[slot].size()};
+		}
+		NeoError error {};
+		const auto status = neo_renderer_execute_guest_tile_list_raster_setup(g_live_renderer.get(),
+		    prepared.plan.get(), storage.data(), storage.size(), error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native tile-list raster setup failed ({}): {}", status, error.data());
+			return false;
+		}
+		const std::array<LibKernel::Memory::GuestMemoryWrite, 3> writes {{
+		    {prepared.ranges[0].address, output[0].data(), output[0].size()},
+		    {prepared.ranges[1].address, output[1].data(), output[1].size()},
+		    {prepared.ranges[2].address, output[2].data(), output[2].size()},
+		}};
+		if (!LibKernel::Memory::TryCopyToGuestMemory(writes)) {
+			m_error = "native tile-list raster setup lost its checked guest writeback";
+			return false;
+		}
+		m_prepared_tile_list_raster_setup.reset();
+		LogNeoVerbose("Neo guest completed native 12A4 tile-list raster setup and published {} checked output ranges\n",
+		              writes.size());
+		return true;
+	}
+#endif
 #endif
 
 #if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST)
@@ -7521,6 +9428,9 @@ private:
 		              NeoWorldMrt::IsStandaloneGs8661(draw) || NeoWorldMrt::IsAceIndexedGs93f3(draw)
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_93F3)
 		              || NeoWorldMrt::IsStandaloneGs93f3(draw)
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+		              || NeoWorldMrt::IsAceFoldedGs93f3(draw)
+#endif
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_A57E)
 		              || NeoWorldMrt::IsStandaloneGsA57e(draw)
@@ -7531,8 +9441,12 @@ private:
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_175D)
 		              || NeoWorldMrt::IsStandaloneGs175d(draw)
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+		              || NeoWorldMrt::HasAceCompactGs5aafRaster(draw)
+#endif
+		              || IsEnabledAceCompactGs9546(draw)
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_A209)
-		              || NeoWorldMrt::IsAceIndexedGsA209(draw)
+		              || NeoWorldMrt::IsAceIndexedGsA209(draw) || IsEnabledAceFold3GsA209(draw)
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && \
     defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
@@ -7612,9 +9526,9 @@ private:
 
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
 	static size_t WorldColorHistorySlot(const NeoWorldMrt::Attachments& attachments, size_t slot) {
-		// The three-target pass binds the shared RG16 plane at CB2; the following
-		// world passes bind that physical plane at CB4.
-		return attachments.color_count == 3u && slot == 2u ? 4u : slot;
+		// World passes bind the shared RG16 plane at CB2 or CB4. The motion
+		// vector pass binds it at CB0. Readers still check both physical ranges.
+		return attachments.colors[slot].format == Prospero::BufferFormat::k16_16Float ? 4u : slot;
 	}
 
 	bool HasCurrentWorldWrites(std::span<const NeoWorldMrt::Range> ranges, size_t write_index) const {
@@ -7624,6 +9538,232 @@ private:
 		       std::ranges::equal(ranges, std::span(m_earlier_writes).subspan(write_index, ranges.size()), same_range) &&
 		       std::ranges::none_of(ranges, [&](auto range) { return AliasesRawWrite(range.address, range.bytes, end); });
 	}
+
+	bool HasCurrentWorldHtile(const PreparedBufferOperation& update) const {
+		return update.follows_world_depth_write &&
+		       update.follows_world_depth_write == m_completed_world_depth_write &&
+		       update.write_index < m_completed_raw_write_count &&
+		       !AliasesRawWrite(update.range.address, update.range.bytes, update.write_index + 1u);
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_STENCIL_MATERIAL) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_RECTANGLE)
+	const char* PrepareWorldMaterialResolve(const NeoQueue::DirectCompute& dispatch) {
+		constexpr size_t ShaderWords = 208u;
+		if (!dispatch.program_guest_va || AliasesEarlierWrite(*dispatch.program_guest_va, ShaderWords * sizeof(uint32_t)) ||
+		    std::ranges::any_of(dispatch.start, [](auto word) { return word.value_or(0u) != 0u; })) {
+			return "native material resolve has invalid program backing or launch origin";
+		}
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, ShaderWords);
+		if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+		    program->words.size() != ShaderWords || program->hash != 0x0115bb77aafe15afull) {
+			return "native material resolve requires the checked zero-scratch 0115 shader";
+		}
+		PreparedWorldMaterialResolve prepared {&dispatch, MakeImageRequest(dispatch), std::move(*program)};
+		struct ReadContext {
+			const LiveGraphicsSubmission& submission;
+			std::vector<ComputeSnapshot>& inputs;
+			size_t bytes_left = 128u * 1024u;
+		};
+		ReadContext context {*this, prepared.inputs};
+		const auto read = [](void* user, uint64_t address, uint8_t* out, size_t bytes) -> int32_t {
+			auto& context = *static_cast<ReadContext*>(user);
+			const auto& submission = context.submission;
+			// The exact planner requests 64 KiB only for the scene RG16 image.
+#if defined(NEO_RENDERER_HAS_GUEST_SCENE_LIGHT) && defined(NEO_RENDERER_HAS_GUEST_VOLUME_SCENE_SEQUENCE)
+			const bool retired_scene_image = bytes == 0x10000u && submission.HasCompletedSceneLightVolume(
+			    {{address, bytes}, {128u, 128u, 1u}, 23u, 0u, 0u}, {VolumeDispatchKind::Scene9446, 0x50u});
+#else
+			constexpr bool retired_scene_image = false;
+#endif
+			if (bytes > context.bytes_left || context.inputs.size() >= 16u ||
+			    submission.AliasesPlannedTarget(address, bytes) ||
+			    (!retired_scene_image && submission.AliasesRawWrite(address, bytes, 0u)) ||
+			    VideoOut::VideoOutNeoOverlapsRegisteredBuffer(address, bytes) ||
+			    !ReadOrderedCullMemory(address, out, bytes)) {
+				return 0;
+			}
+			if (retired_scene_image) {
+				LogNeoVerbose("Neo guest material resolve read retired CS9446 image {:#x}+{:#x}\n", address, bytes);
+			}
+			context.inputs.push_back({address, std::vector<uint8_t>(out, out + bytes)});
+			context.bytes_left -= bytes;
+			return 1;
+		};
+		NeoError error {};
+		const auto status = neo_renderer_validate_guest_stencil_material(
+		    &prepared.request, prepared.program.words.data(), prepared.program.words.size(), read, &context,
+		    &prepared.views, error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native material resolve preflight failed ({}) {}", status, error.data());
+			return m_error.c_str();
+		}
+		if (const char* failure = CheckWorldMaterialBacking(prepared)) {
+			return failure;
+		}
+		prepared.write_index = m_earlier_writes.size();
+		for (size_t index = 0; index < prepared.color_history_slots.size(); ++index) {
+			const auto& color = prepared.views.colors[index];
+			const auto& dcc = prepared.views.dcc[index];
+			m_earlier_writes.push_back({color.address, color.bytes});
+			m_earlier_writes.push_back({dcc.address, dcc.bytes});
+		}
+		m_world_material_resolves.push_back(std::move(prepared));
+		return nullptr;
+	}
+
+	const char* CheckWorldMaterialBacking(PreparedWorldMaterialResolve& prepared) const {
+		const auto& views = prepared.views;
+		const auto check = [&](const NeoGuestBufferRange& range, bool writable) {
+			return !AliasesPlannedTarget(range.address, range.bytes) &&
+			       !VideoOut::VideoOutNeoOverlapsRegisteredBuffer(range.address, range.bytes) &&
+			       std::ranges::none_of(g_live_frames, [&](const auto& entry) {
+				       return TargetOverlapsRange(entry.first, entry.second, range.address, range.bytes);
+			       }) && LibKernel::Memory::CheckGuestMemoryRange(range.address, range.bytes, false) &&
+			       (!writable || LibKernel::Memory::CheckGuestMemoryRange(range.address, range.bytes, true));
+		};
+		const std::array depth_stencil {NeoWorldMrt::Range {views.depth.address, views.depth.bytes},
+		                                NeoWorldMrt::Range {views.stencil.address, views.stencil.bytes}};
+		const std::array metadata {NeoWorldMrt::Range {views.htile.address, views.htile.bytes}};
+		if (!m_completed_world_depth_write || !HasCurrentWorldWrites(depth_stencil, *m_completed_world_depth_write) ||
+		    views.depth.bytes != DepthPlaneBytes || views.stencil.bytes != StencilPlaneBytes ||
+		    views.htile.bytes != HtilePlaneBytes || !check(views.depth, false) || !check(views.stencil, false) ||
+		    !check(views.htile, false)) {
+			return "native material resolve requires the current retired world depth and stencil";
+		}
+		if (!HasCurrentWorldWrites(metadata, *m_completed_world_depth_write + 2u) &&
+		    std::ranges::none_of(m_buffer_operations, [&](const auto& update) {
+			    return update.kind == BufferOperation::HtileUpdate && update.range.address == views.htile.address &&
+			           update.range.bytes == views.htile.bytes && HasCurrentWorldHtile(update);
+		    })) {
+			return "native material resolve requires current expanded world HTILE backing";
+		}
+		for (size_t index = 0; index < prepared.color_history_slots.size(); ++index) {
+			const auto& color = views.colors[index];
+			const auto& dcc = views.dcc[index];
+			if (color.bytes != NeoWorldMrt::ColorBytes || dcc.bytes != NeoWorldMrt::DccBytes ||
+			    !check(color, true) || !check(dcc, true)) {
+				return "native material resolve has an unchecked RGBA8 or DCC range";
+			}
+			const std::array ranges {NeoWorldMrt::Range {color.address, color.bytes},
+			                         NeoWorldMrt::Range {dcc.address, dcc.bytes}};
+			using Prospero::BufferFormat;
+			const auto history = std::ranges::find_if(m_completed_world_colors, [&](const auto& prior) {
+				return prior && prior->write_mask == 0xfu &&
+				       (prior->format == BufferFormat::k8_8_8_8UNorm || prior->format == BufferFormat::k8_8_8_8Srgb) &&
+				       HasCurrentWorldWrites(ranges, prior->write_index);
+			});
+			if (history != m_completed_world_colors.end()) {
+				prepared.color_history_slots[index] = static_cast<size_t>(history - m_completed_world_colors.begin());
+				continue;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_DCC_INIT)
+			// SRT slots +0x70 and +0xb0 are the write-only CB3 and CB2 planes.
+			// A thinner pass may leave these in the original zero-clear encoding.
+			if (index == 1u || index == 3u) {
+				const size_t world_slot = index == 1u ? 3u : 2u;
+				const auto* clear = PreviousDccWrite(dcc.address, dcc.bytes);
+				if (!m_completed_world_colors[world_slot] && clear && clear->write_index < m_completed_raw_write_count &&
+				    HasOrderedDccFill(dcc.address, dcc.bytes, 0u) && !AliasesRawWrite(color.address, color.bytes, 0u)) {
+					prepared.color_history_slots[index] = world_slot;
+					prepared.cleared_colors[index] = true;
+					continue;
+				}
+			}
+#endif
+			return "native material resolve needs current world colors or retired zero clears for its write-only planes";
+		}
+		return nullptr;
+	}
+
+	bool DispatchWorldMaterialResolve(const NeoQueue::DirectCompute& dispatch) {
+		if (m_next_world_material_resolve >= m_world_material_resolves.size() ||
+		    m_world_material_resolves[m_next_world_material_resolve].dispatch != &dispatch) {
+			m_error = "native material resolve did not match the preflight execution order";
+			return false;
+		}
+		const auto& prepared = m_world_material_resolves[m_next_world_material_resolve];
+		const auto& views = prepared.views;
+		const auto read = [](const NeoGuestBufferRange& range, std::vector<uint8_t>& bytes) {
+			bytes.resize(range.bytes);
+			return ReadOrderedCullMemory(range.address, bytes.data(), bytes.size());
+		};
+		std::vector<uint8_t> depth, htile, stencil, linear_z(NeoWorldMrt::LogicalColorBytes);
+		if (!read(views.depth, depth) || !read(views.htile, htile) || !read(views.stencil, stencil) ||
+		    !DetileOrderedDepth(depth, htile, linear_z, DepthZeroClear::Verified)) {
+			m_error = "native material resolve could not read and decode current world depth and stencil";
+			return false;
+		}
+		std::array<std::vector<uint8_t>, 4> tiled_colors, logical_colors, dcc;
+		NeoGuestStencilMaterialPlanes planes {linear_z.data(), linear_z.size(), stencil.data(), stencil.size(),
+		                                      {}, NeoWorldMrt::LogicalColorBytes};
+		NeoError error {};
+		for (size_t index = 0; index < tiled_colors.size(); ++index) {
+			auto& tiled = tiled_colors[index];
+			auto& logical = logical_colors[index];
+			logical.resize(planes.color_bytes);
+			const bool cleared = prepared.cleared_colors[index];
+			const uint8_t expected_dcc = cleared ? 0u : 0xffu;
+			if (!read(views.colors[index], tiled) || !read(views.dcc[index], dcc[index]) ||
+			    !std::ranges::all_of(dcc[index], [expected_dcc](uint8_t byte) { return byte == expected_dcc; }) ||
+			    (!cleared && neo_renderer_detile_guest_rgba8(NeoWorldMrt::Width, NeoWorldMrt::Height, 0u,
+			                                               tiled.data(), tiled.size(), logical.data(), logical.size(),
+			                                               error.data(), error.size()) != NEO_RENDERER_OK)) {
+				m_error = fmt::format("native material resolve could not decode ordered color {} ({})", index, error.data());
+				return false;
+			}
+			if (prepared.cleared_colors[index]) {
+				std::ranges::fill(dcc[index], 0xffu);
+			}
+			planes.colors[index] = logical.data();
+		}
+		const auto read_input = [](void* user, uint64_t address, uint8_t* out, size_t bytes) -> int32_t {
+			const auto& prepared = *static_cast<const PreparedWorldMaterialResolve*>(user);
+			const auto input = std::ranges::find_if(prepared.inputs, [&](const auto& window) {
+				return window.address == address && window.bytes.size() == bytes;
+			});
+			if (input == prepared.inputs.end()) {
+				return 0;
+			}
+			std::memcpy(out, input->bytes.data(), bytes);
+			return 1;
+		};
+		const auto status = neo_renderer_execute_guest_stencil_material(
+		    g_live_renderer.get(), &prepared.request, prepared.program.words.data(), prepared.program.words.size(),
+		    read_input, &m_world_material_resolves[m_next_world_material_resolve], &planes, error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native material resolve replay failed ({}) {}", status, error.data());
+			return false;
+		}
+		std::array<LibKernel::Memory::GuestMemoryWrite, 8> writes;
+		for (size_t index = 0; index < tiled_colors.size(); ++index) {
+			auto& tiled = tiled_colors[index];
+			const auto& logical = logical_colors[index];
+			if (neo_renderer_tile_guest_rgba8(NeoWorldMrt::Width, NeoWorldMrt::Height, 0u, logical.data(), logical.size(),
+			                                 tiled.data(), tiled.size(), error.data(), error.size()) != NEO_RENDERER_OK) {
+				m_error = fmt::format("native material resolve could not tile color {} ({})", index, error.data());
+				return false;
+			}
+			writes[2u * index] = {views.colors[index].address, tiled.data(), tiled.size()};
+			writes[2u * index + 1u] = {views.dcc[index].address, dcc[index].data(), dcc[index].size()};
+		}
+		if (!LibKernel::Memory::TryCopyToGuestMemory(writes)) {
+			m_error = "native material resolve could not publish the four checked world colors";
+			return false;
+		}
+		for (size_t index = 0; index < tiled_colors.size(); ++index) {
+			auto& history = m_completed_world_colors[prepared.color_history_slots[index]];
+			const auto write_index = prepared.write_index + 2u * index;
+			if (prepared.cleared_colors[index]) {
+				history = CompletedWorldColor {Prospero::BufferFormat::k8_8_8_8UNorm, 0xfu, write_index};
+			} else {
+				history->write_index = write_index;
+			}
+		}
+		++m_next_world_material_resolve;
+		LogNeoVerbose("Neo guest completed native 0115 world material resolve to four guest colors\n");
+		return true;
+	}
+#endif
 
 	const char* CheckWorldAttachments(WorldMrtInputs& world, bool allow_cleared_depth) const {
 		const auto& attachments = world.attachments;
@@ -7669,6 +9809,10 @@ private:
 		}
 		const std::array depth_ranges {attachments.depth, attachments.stencil, attachments.htile};
 		const auto depth = std::span(depth_ranges);
+		const auto htile = std::ranges::find_if(buffer_writers, [&](const auto& writer) {
+			return writer.kind == BufferOperation::HtileUpdate && writer.range.address == attachments.htile.address &&
+			       writer.range.bytes == attachments.htile.bytes;
+		});
 		bool refreshed_stencil = false;
 #if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_COLOR)
 		refreshed_stencil = m_completed_tile_list_stencil_write &&
@@ -7676,16 +9820,13 @@ private:
 #endif
 		if (m_completed_world_depth_write) {
 			const auto index = *m_completed_world_depth_write;
-			if ((!refreshed_stencil && HasCurrentWorldWrites(depth, index)) ||
-			    (refreshed_stencil && HasCurrentWorldWrites(depth.first<1>(), index) &&
-			     HasCurrentWorldWrites(depth.last<1>(), index + 2u))) {
+			const bool current_htile = HasCurrentWorldWrites(depth.last<1>(), index + 2u) ||
+			                           (htile != buffer_writers.end() && HasCurrentWorldHtile(*htile));
+			if (current_htile && HasCurrentWorldWrites(depth.first<1>(), index) &&
+			    (refreshed_stencil || HasCurrentWorldWrites(depth.subspan<1, 1>(), index + 1u))) {
 				return nullptr;
 			}
 		}
-		const auto htile = std::ranges::find_if(buffer_writers, [&](const auto& writer) {
-			return writer.kind == BufferOperation::HtileUpdate && writer.range.address == attachments.htile.address &&
-			       writer.range.bytes == attachments.htile.bytes;
-		});
 		if (allow_cleared_depth && !m_point_depth_planes && !m_completed_world_depth_write) {
 			const auto* stencil = PreviousDccWrite(attachments.stencil.address, attachments.stencil.bytes);
 			if (htile == buffer_writers.end() || !htile->follows_zero_htile_clear ||
@@ -7751,6 +9892,55 @@ private:
 		return nullptr;
 	}
 
+#if (defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) || defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_9546)) && \
+    defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+	bool MatchesRawCompactVisibilityTag(const NeoGraphics::FirstDraw& draw, NeoGuestBufferRange arena,
+	                              uint64_t address, uint32_t expected) const {
+		constexpr auto GsUser = Pm4::SPI_SHADER_USER_DATA_GS_0;
+		const auto scene_lo = draw.shader.Value(GsUser + 2u);
+		const auto scene_hi = draw.shader.Value(GsUser + 3u);
+		const auto selector = draw.shader.Value(GsUser + 10u).value_or(0u);
+		const uint64_t offset = (selector << 2u) & 0x1ffffffcu;
+		if (!scene_lo || !scene_hi || *scene_hi > 0xffffu || arena.bytes < sizeof(expected) ||
+		    offset > arena.bytes - sizeof(expected) || address != arena.address + offset) {
+			return false;
+		}
+		const auto descriptor_address = NeoPm4::DecodeAddress(*scene_lo, *scene_hi) + 0x560u;
+		std::array<uint32_t, 4> descriptor {};
+		uint32_t word = 0;
+		return !AliasesPlannedTarget(descriptor_address, sizeof(descriptor)) &&
+		       !AliasesRawWrite(descriptor_address, sizeof(descriptor), m_completed_raw_write_count) &&
+		       ReadOrderedCullMemory(descriptor_address, descriptor.data(), sizeof(descriptor)) &&
+		       NeoPm4::DecodeAddress(descriptor[0], descriptor[1] & 0xffffu) == arena.address &&
+		       descriptor[1] >> 16u == 1u && descriptor[2] == arena.bytes && descriptor[3] == 0x30005004u &&
+		       !AliasesPlannedTarget(address, sizeof(word)) &&
+		       !AliasesRawWrite(address, sizeof(word), m_completed_raw_write_count) &&
+		       ReadOrderedCullMemory(address, &word, sizeof(word)) && word == expected;
+	}
+
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+	const PublishedVisibilityCompactEmpty* Find5aafCompactEmpty(const NeoQueue::IndirectDraw& indirect) const {
+		if (!NeoWorldMrt::HasAceCompactGs5aafRaster(indirect.draw)) {
+			return nullptr;
+		}
+		const auto record = std::ranges::find(g_world_visibility_compact_empty, indirect.args_guest_va,
+		                                     &PublishedVisibilityCompactEmpty::args_address);
+		std::array<uint32_t, 4> args {};
+		if (record == g_world_visibility_compact_empty.end() ||
+		    AliasesPlannedTarget(indirect.args_guest_va, sizeof(args)) ||
+		    AliasesRawWrite(indirect.args_guest_va, sizeof(args), m_completed_raw_write_count) ||
+		    !ReadOrderedCullMemory(indirect.args_guest_va, args.data(), sizeof(args)) ||
+		    args != std::array {0u, 1u, 0u, 0u} ||
+		    !MatchesRawCompactVisibilityTag(indirect.draw, record->arena, record->token_address, 0u)) {
+			return nullptr;
+		}
+		return &*record;
+	}
+
+#endif
+
 	const char* PrepareWorldStandalone(const NeoQueue::IndirectDraw& indirect,
 	                                  const NeoWorldMrt::Attachments& attachments) {
 		const auto& draw = indirect.draw;
@@ -7760,10 +9950,18 @@ private:
 		const bool gs7f03 = NeoWorldMrt::IsStandaloneGs7f03(draw);
 		const bool gs8661 = NeoWorldMrt::IsStandaloneGs8661(draw);
 		const bool ace_93f3 = NeoWorldMrt::IsAceIndexedGs93f3(draw);
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_93F3) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && \
+    defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+		const bool ace_93f3_folded = NeoWorldMrt::IsAceFoldedGs93f3(draw);
+#else
+		constexpr bool ace_93f3_folded = false;
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_A209)
 		const bool ace_a209 = NeoWorldMrt::IsAceIndexedGsA209(draw);
+		const bool ace_a209_fold3 = IsEnabledAceFold3GsA209(draw);
 #else
 		constexpr bool ace_a209 = false;
+		constexpr bool ace_a209_fold3 = false;
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && \
     defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
@@ -7772,15 +9970,24 @@ private:
 		constexpr bool ace_74df = false;
 #endif
 		const auto selector = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + 10u);
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+		const bool ace_5aaf = NeoWorldMrt::HasAceCompactGs5aafRaster(draw);
+#else
+		constexpr bool ace_5aaf = false;
+#endif
+		const bool ace_9546 = IsEnabledAceCompactGs9546(draw);
 		const bool f7ca_indexed = NeoWorldMrt::IsStandaloneDitherZeroOnly(draw);
 		// The native GS7F03 resource plan checks its narrower point and item limits.
 		const bool gs93f3 = NeoWorldMrt::IsStandaloneGs93f3(draw);
 		uint32_t point_limit = gs7f03 || (selector == 0u && !gs93f3) ? 128u : 1u;
+		if (ace_93f3_folded) {
+			point_limit = 2u;
+		}
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 		if (f7ca_indexed) {
 			point_limit = VisibilityCompactBlockWords;
 		}
-		if (ace_a209) {
+		if (ace_a209 || ace_5aaf || ace_9546) {
 			point_limit = VisibilityCompactMaxWords;
 		}
 #endif
@@ -7790,7 +9997,9 @@ private:
 			    return TargetsOverlap(indirect.args_guest_va, sizeof(args), range.address, range.bytes);
 		    }) || !ReadOrderedCullMemory(indirect.args_guest_va, args.data(), sizeof(args)) ||
 		    args[1] != 1u || args[2] != 0u || args[3] != 0u ||
-		    args[0] > point_limit || ((gs7f03 || gs8661 || ace_a209 || ace_74df) && args[0] == 0u)) {
+		    (ace_93f3_folded && args[0] != 2u) ||
+		    (ace_a209_fold3 && args[0] != 1u) ||
+		    args[0] > point_limit || ((gs7f03 || gs8661 || ace_a209 || ace_74df || ace_9546) && args[0] == 0u)) {
 			return "native standalone world MRT needs a stable mapped point argument record";
 		}
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
@@ -7819,6 +10028,17 @@ private:
 			if (!HasCheckedWorldShaderPair(draw, attachments, *gs, *ps)) {
 				return "native world MRT needs the checked zero-scratch shader pair";
 			}
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+			if (ace_5aaf) {
+				const auto* receipt = Find5aafCompactEmpty(indirect);
+				if (!receipt || std::ranges::any_of(ranges, [&](const auto& range) {
+				        return TargetsOverlap(receipt->token_address, sizeof(uint32_t), range.address, range.bytes);
+				    })) {
+					return "native 5AAF draw needs its released empty compact row";
+				}
+				prepared.compact_empty_generation = g_world_visibility_compact_generation;
+			}
+#endif
 			// A zero-count packet never invokes either shader or writes attachments.
 			// The indirect draw executor rechecks that the record is still empty.
 			prepared.zero_vertices_only = true;
@@ -7829,16 +10049,25 @@ private:
 		NeoGuestBufferRange list {};
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 		std::optional<PublishedVisibilityCompactList> indexed;
-		const bool folded = ace_74df || (ace_93f3 && (selector.value_or(0u) & 0xf8000000u) == 0x38000000u);
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF_FOLD3)
+		const bool gs74df_fold3 = ace_74df && NeoWorldMrt::HasGs74dfFold3Raster(draw);
+#else
+		constexpr bool gs74df_fold3 = false;
 #endif
-		if (f7ca_indexed || ace_93f3 || ace_a209 || ace_74df) {
+		const bool folded = ace_93f3_folded || ace_74df || ace_a209_fold3 ||
+		                    (ace_93f3 && (selector.value_or(0u) & 0xf8000000u) == 0x38000000u);
+		const auto compact_words = ace_93f3_folded ? 8u :
+		                           (gs74df_fold3 || ace_a209_fold3) ? VisibilityFold3Words : args[0];
+#endif
+		if (f7ca_indexed || ace_93f3 || ace_93f3_folded || ace_a209 || ace_a209_fold3 || ace_74df || ace_5aaf || ace_9546) {
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 			if (folded) {
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 				const auto* entry = FindVisibilityFoldedCompact(indirect.args_guest_va);
-				if (entry && entry->tag.value >> 15u == 1u) {
+				if (entry && entry->vertices == args[0] && entry->Words().size() == compact_words) {
 					indexed = PublishedVisibilityCompactList {entry->tag.args_address, entry->tag.address, entry->tag.value,
-					                                         1u, entry->arena, entry->storage, entry->entry, {entry->word}};
+					                                         entry->vertices, entry->arena, entry->storage, entry->entry, {}};
+					std::ranges::copy(entry->Words(), indexed->words.begin());
 				}
 #endif
 			} else if (args[0] == 1u) {
@@ -7863,12 +10092,37 @@ private:
 				       });
 			};
 			if (attachments.color_count != 5u ||
-			    !indexed || indexed->vertices != args[0] || indexed->entries.bytes != uint64_t {args[0]} * sizeof(uint32_t) ||
+			    !indexed || indexed->vertices != args[0] || indexed->entries.bytes != uint64_t {compact_words} * sizeof(uint32_t) ||
 			    indexed->token_address != indexed->arena.address + tag_offset ||
 			    conflicts(indexed->token_address, sizeof(indexed->token)) ||
 			    conflicts(indexed->entries.address, indexed->entries.bytes)) {
 				return "native indexed world MRT needs its released visibility arguments, token and compact list";
 			}
+			if (gs74df_fold3 || ace_93f3_folded || ace_a209_fold3) {
+				uint32_t token = 0u;
+				std::array<uint32_t, VisibilityCompactMaxWords> storage {};
+				const auto words = std::span(storage).first(compact_words);
+				if (!ReadOrderedCullMemory(indexed->token_address, &token, sizeof(token)) || token != indexed->token ||
+				    !ReadOrderedCullMemory(indexed->entries.address, words.data(), words.size_bytes()) ||
+				    !std::ranges::equal(words, std::span(indexed->words).first(words.size()))) {
+					return "native world folded compact contents changed after ACE release";
+				}
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) || defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_9546)
+			if ((ace_5aaf || ace_9546) &&
+			    !MatchesRawCompactVisibilityTag(draw, indexed->arena, indexed->token_address, indexed->token)) {
+				return "native raw compact world draw needs its original typed visibility arena and released token";
+			}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
+			if (ace_93f3_folded && VisibilityTagAddress(draw, selector.value_or(0u), indexed->arena) != indexed->token_address) {
+				return "native 93F3 folded draw needs its original typed visibility arena";
+			}
+			if (ace_a209_fold3 && (indexed->token >> 15u != VisibilityFold3Words ||
+			    VisibilityTagAddress(draw, selector.value_or(0u), indexed->arena) != indexed->token_address)) {
+				return "native A209 Fold3 draw needs its original typed visibility arena and three released members";
+			}
+#endif
 			list = indexed->entries;
 #else
 			return "native standalone world MRT needs a stable mapped point argument record";
@@ -7892,7 +10146,8 @@ private:
 
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
-	std::optional<uint64_t> VisibilityTagAddress(const NeoGraphics::FirstDraw& draw, uint32_t selector) const {
+	std::optional<uint64_t> VisibilityTagAddress(const NeoGraphics::FirstDraw& draw, uint32_t selector,
+	                                             NeoGuestBufferRange range) const {
 		const auto& shader = draw.shader;
 		constexpr auto GsUser = Pm4::SPI_SHADER_USER_DATA_GS_0;
 		const auto scene_lo = shader.Value(GsUser + 2u);
@@ -7900,15 +10155,15 @@ private:
 		if (!scene_lo || !scene_hi || *scene_hi > 0xffffu) {
 			return std::nullopt;
 		}
-		const auto tag_address = g_world_visibility_arena.address + ((selector << 2u) & 0x1ffffffcu);
+		const auto tag_address = range.address + ((selector << 2u) & 0x1ffffffcu);
 		const auto arena_descriptor = NeoPm4::DecodeAddress(*scene_lo, *scene_hi) + 0x560u;
 		std::array<uint32_t, 4> arena {};
-		if (!WorldArenaContains(g_world_visibility_arena, tag_address, sizeof(uint32_t)) ||
+		if (!WorldArenaContains(range, tag_address, sizeof(uint32_t)) ||
 		    AliasesPlannedTarget(arena_descriptor, sizeof(arena)) ||
 		    AliasesRawWrite(arena_descriptor, sizeof(arena), m_completed_raw_write_count) ||
 		    !ReadOrderedCullMemory(arena_descriptor, arena.data(), sizeof(arena)) ||
-		    NeoPm4::DecodeAddress(arena[0], arena[1] & 0xffffu) != g_world_visibility_arena.address ||
-		    arena[1] >> 16u != 1u || arena[2] != g_world_visibility_arena.bytes || arena[3] != 0x30005004u) {
+		    NeoPm4::DecodeAddress(arena[0], arena[1] & 0xffffu) != range.address ||
+		    arena[1] >> 16u != 1u || arena[2] != range.bytes || arena[3] != 0x30005004u) {
 			return std::nullopt;
 		}
 		return tag_address;
@@ -7930,9 +10185,14 @@ private:
 		}
 		const auto tag = std::ranges::find(g_world_visibility_allocator_tags, indirect.args_guest_va,
 		                                   &PublishedVisibilityTag::args_address);
-		if (tag == g_world_visibility_allocator_tags.end() ||
-		    (tag->value != 0u && !NeoWorldMrt::IsAceIndexedGsA209(draw)) ||
-		    VisibilityTagAddress(draw, selector) != tag->address || !VisibilityTagUnchanged(*tag) ||
+		if (tag == g_world_visibility_allocator_tags.end()) {
+			return nullptr;
+		}
+		const bool accepted_tag = NeoWorldMrt::HasEmptyGs9546Raster(draw)
+		    ? (tag->value & ~0x7fffu) == 0x80000000u
+		    : tag->value == 0u || NeoWorldMrt::IsAceIndexedGsA209(draw);
+		if (!accepted_tag ||
+		    VisibilityTagAddress(draw, selector, g_world_visibility_arena) != tag->address || !VisibilityTagUnchanged(*tag) ||
 		    std::ranges::any_of(g_world_visibility_arena_writes, [&](const auto& range) {
 			    return TargetsOverlap(indirect.args_guest_va, ArgsBytes, range.address, range.bytes);
 		    })) {
@@ -7945,7 +10205,8 @@ private:
 		const auto& draw = indirect.draw;
 		if (draw.indices || draw.gs_back_program_guest_va != 0u || draw.primitive_type != 1u ||
 		    draw.initiator != 2u || draw.shader_stages != 0x82030u ||
-		    !(NeoWorldMrt::IsAceIndexedGsA209(draw) || NeoWorldMrt::HasEmptyGs74dfRaster(draw))) {
+		    !(NeoWorldMrt::IsAceIndexedGsA209(draw) || NeoWorldMrt::HasEmptyGs74dfRaster(draw) ||
+		      NeoWorldMrt::HasEmptyGs9546Raster(draw))) {
 			return nullptr;
 		}
 		const auto* tag = FindUnwrittenVisibilityRow(indirect);
@@ -7961,15 +10222,23 @@ private:
 
 	const char* PrepareInheritedEmptyVisibilityDraw(const NeoQueue::IndirectDraw& indirect, const PublishedVisibilityTag& tag) {
 		const auto& draw = indirect.draw;
-		const bool gs74df = NeoWorldMrt::HasEmptyGs74dfRaster(draw);
-		const auto raster = gs74df ? NeoWorldMrt::CheckedRaster::EmptyGs74df : NeoWorldMrt::CheckedRaster::GsA209;
-		const auto attachments = NeoWorldMrt::Decode(draw, false, false, false, raster);
+		using NeoWorldMrt::CheckedRaster;
+		struct EmptyProfile {
+			CheckedRaster raster;
+			size_t gs_words, ps_words;
+			uint64_t gs_hash, ps_hash;
+		};
+		const auto profile = NeoWorldMrt::HasEmptyGs9546Raster(draw)
+		    ? EmptyProfile {CheckedRaster::EmptyGs9546, NeoWorldMrt::CompactGs9546Words, NeoWorldMrt::CompactPs2120Words,
+		                    NeoWorldMrt::CompactGs9546Hash, NeoWorldMrt::CompactPs2120Hash}
+		    : NeoWorldMrt::HasEmptyGs74dfRaster(draw)
+		    ? EmptyProfile {CheckedRaster::EmptyGs74df, 956u, 852u, 0x74df214777000cbbull, 0xd4505565fea463d6ull}
+		    : EmptyProfile {CheckedRaster::GsA209, 6464u, 1328u, 0xa20914d0686c38dcull, 0x99f7026a7df7abd0ull};
+		const auto attachments = NeoWorldMrt::Decode(draw, false, false, false, profile.raster);
 		if (!attachments) {
 			return "native empty visibility draw needs its checked raster state";
 		}
-		const size_t gs_words = gs74df ? 956u : 6464u;
-		const size_t ps_words = gs74df ? 852u : 1328u;
-		const size_t gs_bytes = gs_words * sizeof(uint32_t), ps_bytes = ps_words * sizeof(uint32_t);
+		const size_t gs_bytes = profile.gs_words * sizeof(uint32_t), ps_bytes = profile.ps_words * sizeof(uint32_t);
 		if (AliasesEarlierWrite(draw.gs.program_guest_va, gs_bytes) ||
 		    AliasesEarlierWrite(draw.ps.program_guest_va, ps_bytes) ||
 		    std::ranges::any_of(attachments->Ranges(), [&](const auto& range) {
@@ -7980,12 +10249,10 @@ private:
 		    })) {
 			return "native empty visibility draw lost its checked backing";
 		}
-		const auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, gs_words);
-		const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, ps_words);
-		const uint64_t gs_hash = gs74df ? 0x74df214777000cbbull : 0xa20914d0686c38dcull;
-		const uint64_t ps_hash = gs74df ? 0xd4505565fea463d6ull : 0x99f7026a7df7abd0ull;
-		if (!gs || !ps || gs->hash != gs_hash || ps->hash != ps_hash ||
-		    gs->words.size() != gs_words || ps->words.size() != ps_words ||
+		const auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, profile.gs_words);
+		const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, profile.ps_words);
+		if (!gs || !ps || gs->hash != profile.gs_hash || ps->hash != profile.ps_hash ||
+		    gs->words.size() != profile.gs_words || ps->words.size() != profile.ps_words ||
 		    gs->type != Prospero::ShaderBinaryType::kGs || ps->type != Prospero::ShaderBinaryType::kPs ||
 		    gs->scratch_size_dwords != 0u || ps->scratch_size_dwords != 0u) {
 			return "native empty visibility draw needs its checked zero-scratch shader pair";
@@ -8009,18 +10276,27 @@ private:
 			return nullptr;
 		}
 		const auto address = indirect.args_guest_va;
+		constexpr auto ArgsBytes = sizeof(Pm4::DrawIndirectCommand);
+		std::array<uint32_t, 4> args {};
+		if (AliasesPlannedTarget(address, ArgsBytes) || AliasesRawWrite(address, ArgsBytes, m_completed_raw_write_count) ||
+		    !ReadOrderedCullMemory(address, args.data(), sizeof(args)) || args != std::array {0u, 1u, 0u, 0u}) {
+			return nullptr;
+		}
+		if (const auto* entry = FindVisibilityFoldedCompact(address);
+		    entry && entry->entry.bytes == 0u && entry->tag.value >> 15u == 0u &&
+		    VisibilityTagAddress(draw, selector, entry->arena) == entry->tag.address &&
+		    VisibilityTagUnchanged(entry->tag)) {
+			return &entry->tag;
+		}
 		const auto count = std::ranges::find(g_world_visibility_counts, address, &PublishedVisibilityDrawCount::address);
 		const auto tag = std::ranges::find(g_world_visibility_tags, address, &PublishedVisibilityTag::args_address);
 		constexpr auto CountBytes = sizeof(uint32_t);
-		constexpr auto ArgsBytes = sizeof(Pm4::DrawIndirectCommand);
-		std::array<uint32_t, 4> args {};
 		if (count == g_world_visibility_counts.end() || count->vertices != 0u ||
 		    tag == g_world_visibility_tags.end() || (tag->value >> 15u) != 0u ||
-		    AliasesPlannedTarget(address, ArgsBytes) || AliasesRawWrite(address, ArgsBytes, m_completed_raw_write_count) ||
 		    std::ranges::any_of(g_world_visibility_arena_writes, [&](const auto& range) {
 			    return TargetsOverlap(address + CountBytes, ArgsBytes - CountBytes, range.address, range.bytes);
-		    }) || !ReadOrderedCullMemory(address, args.data(), sizeof(args)) || args != std::array {0u, 1u, 0u, 0u} ||
-		    VisibilityTagAddress(draw, selector) != tag->address || !VisibilityTagUnchanged(*tag)) {
+		    }) || VisibilityTagAddress(draw, selector, g_world_visibility_arena) != tag->address ||
+		    !VisibilityTagUnchanged(*tag)) {
 			return nullptr;
 		}
 		return &*tag;
@@ -8104,7 +10380,15 @@ private:
 			const bool one_point = args[0] == 1u &&
 			                       (!tag_is_published || (paired && tag->value == WorldVisibilityInlineTag));
 			const bool grouped = paired && IsWorldVisibilityGroupedDraw(args[0], tag->value);
-			if ((!one_point && !grouped) || gs->hash != 0xdd03ce254dd9c43aull ||
+			const bool checked_dd03 = gs->hash == 0xdd03ce254dd9c43aull && (one_point || grouped);
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_C94D_907E)
+			const bool checked_907e = gs->hash == 0x907ec100ee2e4543ull && paired &&
+			                         (IsWorldVisibility907eInlineDraw(args[0], tag->value) || grouped) &&
+			                         VisibilityTagUnchanged(*tag);
+#else
+			constexpr bool checked_907e = false;
+#endif
+			if ((!checked_dd03 && !checked_907e) ||
 			    (selector & 0xf8000000u) != 0x38000000u ||
 			    !WorldArenaContains(arena, indirect.args_guest_va, sizeof(args)) ||
 			    !WorldArenaContains(arena, tag_address, sizeof(uint32_t)) ||
@@ -8115,7 +10399,7 @@ private:
 			    std::ranges::any_of(attachments.Ranges(), [&](const auto& target) {
 				    return TargetsOverlap(arena.address, arena.bytes, target.address, target.bytes);
 			    })) {
-				return "native ACE world draw needs the checked DD03 point count, tag and arena";
+				return "native ACE world draw needs its checked shader, point count, tag and arena";
 			}
 			PreparedWorldIndirect world {{}, std::move(*gs), std::move(*ps)};
 			if (const auto* error = PrepareWorldInputs(draw, attachments, world.gs, world.ps, {}, world.inputs)) {
@@ -8152,6 +10436,21 @@ private:
 	};
 
 	static WorldPrograms GetWorldPrograms(const NeoGraphics::FirstDraw& draw, const NeoWorldMrt::Attachments& attachments) {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_3E75)
+		if (attachments.color_count == 5u && NeoWorldMrt::HasGs3e75Raster(draw)) {
+			return {744u, NeoWorldMrt::PaletteColorDiagnosticPsWords, 0x3e75849c96c0a322ull,
+			        NeoWorldMrt::PaletteColorDiagnosticPsHash};
+		}
+#endif
+		if (attachments.color_count == 3u && NeoWorldMrt::IsIndexedGs7756(draw)) {
+			return {2232u, 744u, 0x77560f8a0144a150ull, 0x390ebd89de223b84ull};
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED_2897)
+		if (attachments.color_count == 3u && NeoWorldMrt::IsIndexedGs2897(draw)) {
+			return {2280u, 840u, 0x28973f426186d0c7ull, 0xb59194f89c4ea96cull};
+		}
+#endif
 		if (attachments.color_count == 3u && NeoWorldMrt::IsIndirectC94d(draw)) {
 			return draw.gs.rsrc1 == 0x022c029au
 			    ? WorldPrograms {2028u, 928u, 0xdd03ce254dd9c43aull, 0xc94d23590f617e78ull}
@@ -8163,6 +10462,12 @@ private:
 		}
 #endif
 		if (draw.location.header == 0xc0012d00u) {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_16D7)
+			if (attachments.color_count == 5u && NeoWorldMrt::PaletteColorDiagnosticRaster(draw)) {
+				return {NeoWorldMrt::PaletteColorDiagnosticGsWords, NeoWorldMrt::PaletteColorDiagnosticPsWords,
+				        NeoWorldMrt::PaletteColorDiagnosticGsHash, NeoWorldMrt::PaletteColorDiagnosticPsHash};
+			}
+#endif
 			if (NeoWorldMrt::IsDirectPalette(draw)) {
 				if (NeoWorldMrt::HasSixPixelInterpolants(draw)) {
 					return {1056u, 1304u, 0xaf1ac0519108175aull, 0x317a8fb83ac12c49ull};
@@ -8209,7 +10514,7 @@ private:
 		}
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_A209)
-		if (NeoWorldMrt::IsAceIndexedGsA209(draw)) {
+		if (NeoWorldMrt::IsAceIndexedGsA209(draw) || IsEnabledAceFold3GsA209(draw)) {
 			return {6464u, 1328u, 0xa20914d0686c38dcull, 0x99f7026a7df7abd0ull};
 		}
 #endif
@@ -8218,8 +10523,28 @@ private:
 			return {1900u, 1328u, 0x53ef21894c7c1274ull, 0xb402b103a919a082ull};
 		}
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+		if (attachments.color_count == 5u && NeoWorldMrt::HasAceCompactGs5aafRaster(draw)) {
+			return {NeoWorldMrt::CompactGs5aafWords, NeoWorldMrt::CompactPs0d45Words,
+			        NeoWorldMrt::CompactGs5aafHash, NeoWorldMrt::CompactPs0d45Hash};
+		}
+#endif
+		if (attachments.color_count == 5u && IsEnabledAceCompactGs9546(draw)) {
+			return {NeoWorldMrt::CompactGs9546Words, NeoWorldMrt::CompactPs2120Words,
+			        NeoWorldMrt::CompactGs9546Hash, NeoWorldMrt::CompactPs2120Hash};
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_E959)
+		if (attachments.color_count == 5u && NeoWorldMrt::HasGsE959Raster(draw)) {
+			return {416u, 1236u, 0x5dee8a0fab3d6184ull, 0xe959808e4ba55f2full};
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_EAF9)
+		if (attachments.color_count == 5u && NeoWorldMrt::HasGsEaf9Raster(draw)) {
+			return {548u, 796u, 0xeaf9c3901fcbf430ull, 0xc22274826c6e23abull};
+		}
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_93F3)
-		if (NeoWorldMrt::IsAceIndexedGs93f3(draw) || NeoWorldMrt::IsStandaloneGs93f3(draw)) {
+		if (NeoWorldMrt::IsAceIndexedGs93f3(draw) || NeoWorldMrt::IsAceFoldedGs93f3(draw) || NeoWorldMrt::IsStandaloneGs93f3(draw)) {
 			return {964u, 1096u, 0x93f3a1fc288233c7ull, 0xfdc835978ea01752ull};
 		}
 #endif
@@ -8245,6 +10570,11 @@ private:
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_C939)
 		if (attachments.color_count == NeoWorldMrt::MaxColors && NeoWorldMrt::IsIndirectC939(draw)) {
 			return {948u, 1420u, 0x3ff27af30f186e57ull, 0xc9396f8584b6a37cull};
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_E075)
+		if (attachments.color_count == NeoWorldMrt::MaxColors && NeoWorldMrt::IsIndirectE075(draw)) {
+			return {776u, 1548u, 0xe07531e14f225d0eull, 0x1e5e23667af7c393ull};
 		}
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_BB19)
@@ -8406,13 +10736,16 @@ private:
 			return "native world MRT needs the checked zero-scratch shader pair";
 		}
 		world = {attachments, {}, m_completed_raw_write_count, m_earlier_writes.size()};
+		const bool accepts_cleared_depth =
+		    (gs.hash == 0x85419e1f6c0ee832ull && ps.hash == 0x8403aafa7d30950dull) ||
+		    (gs.hash == 0x5aaf5cf5e16f6934ull && ps.hash == 0x0d45b16f35449e9bull &&
+		     NeoWorldMrt::HasAceCompactGs5aafRaster(draw));
 		const bool allow_cleared_depth =
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 		    attachments.color_count == 3u ||
 #endif
 		    (attachments.color_count == 5u && draw.location.header == 0xc0032400u && list.bytes != 0u &&
-		     m_next_indirect_point == m_indirect_points.size() &&
-		     gs.hash == 0x85419e1f6c0ee832ull && ps.hash == 0x8403aafa7d30950dull);
+		     m_next_indirect_point == m_indirect_points.size() && accepts_cleared_depth);
 		if (const auto* error = CheckWorldAttachments(world, allow_cleared_depth)) {
 			return error;
 		}
@@ -8432,8 +10765,19 @@ private:
 			return true;
 		};
 		const bool ace_grouped = attachments.color_count == 3u;
-		if (!read_shaders(Pm4::SPI_SHADER_USER_DATA_GS_0, ace_grouped ? 11u : 12u, request.gs_user_data) ||
-		    !read_shaders(Pm4::SPI_SHADER_USER_DATA_PS_0, ace_grouped ? 10u : 12u, request.ps_user_data)) {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+		const bool indexed = ace_grouped && GetIndexedWorldRaster(draw).has_value();
+#else
+		const bool indexed = ace_grouped && NeoWorldMrt::IsIndexedGs7756(draw);
+#endif
+		const bool gs_e959 = gs.hash == 0x5dee8a0fab3d6184ull && ps.hash == 0xe959808e4ba55f2full;
+		const bool ace_5aaf = gs.hash == NeoWorldMrt::CompactGs5aafHash && ps.hash == NeoWorldMrt::CompactPs0d45Hash;
+		const uint32_t gs_user_count = indexed ? 8u : (ace_grouped || gs_e959 || ace_5aaf) ? 11u : 12u;
+		const bool ace_9546 = IsEnabledAceCompactGs9546(draw) && gs.hash == NeoWorldMrt::CompactGs9546Hash &&
+		                      ps.hash == NeoWorldMrt::CompactPs2120Hash;
+		const uint32_t ps_user_count = indexed ? 8u : (ace_grouped || ace_5aaf || ace_9546) ? 10u : 12u;
+		if (!read_shaders(Pm4::SPI_SHADER_USER_DATA_GS_0, gs_user_count, request.gs_user_data) ||
+		    !read_shaders(Pm4::SPI_SHADER_USER_DATA_PS_0, ps_user_count, request.ps_user_data)) {
 			return "native world MRT has incomplete shader user data";
 		}
 		for (const auto range : attachments.Ranges()) {
@@ -8453,7 +10797,13 @@ private:
 #else
 		const bool grouped = false;
 #endif
-		if (args[1] != 1u || args[2] != 0u || args[3] != 0u || (args[0] > 128u && !grouped)) {
+		// The GS8541 mesh proof checks each original cull-list entry on the GPU.
+		constexpr uint32_t Gs8541MaxOrderedPoints = 256u;
+		const bool extended_gs8541 = !prepared.standalone_args && world.attachments.color_count == 5u &&
+		    prepared.world->gs.hash == 0x85419e1f6c0ee832ull && prepared.world->ps.hash == 0x8403aafa7d30950dull &&
+		    (world.request.gs_user_data[10] & 0xf8000000u) == 0x10000000u &&
+		    args[0] <= Gs8541MaxOrderedPoints && args[0] <= world.request.list.bytes / sizeof(uint32_t);
+		if (args[1] != 1u || args[2] != 0u || args[3] != 0u || (args[0] > 128u && !extended_gs8541 && !grouped)) {
 			m_error = "native world MRT requires one ordered point instance with checked arguments";
 			return false;
 		}
@@ -8484,10 +10834,11 @@ private:
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 				const auto* entry = FindVisibilityFoldedCompact(indexed->args_address);
 				const auto same = [](auto a, auto b) { return a.address == b.address && a.bytes == b.bytes; };
-				present = entry && entry->tag.address == indexed->token_address && entry->tag.value == indexed->token &&
+				present = entry && entry->vertices == indexed->vertices &&
+				          entry->tag.address == indexed->token_address && entry->tag.value == indexed->token &&
 				          same(entry->arena, indexed->arena) && same(entry->storage, indexed->storage) &&
 				          same(entry->entry, indexed->entries) &&
-				          entry->word == indexed->words[0];
+				          std::ranges::equal(entry->Words(), std::span(indexed->words).first(entry->Words().size()));
 #endif
 			} else {
 				present = indexed->vertices == 1u
@@ -8734,7 +11085,8 @@ private:
 			return false;
 		}
 		const bool capture_group_reads = IsWorldVisibilityGroupedDraw(args[0], world.ace_published_tag.value) ||
-		    (world.ace_published_tag.value == WorldVisibilityInlineTag && gs.hash == 0xdd03ce254dd9c43aull);
+		    (gs.hash == 0xdd03ce254dd9c43aull && world.ace_published_tag.value == WorldVisibilityInlineTag) ||
+		    (gs.hash == 0x907ec100ee2e4543ull && IsWorldVisibility907eInlineDraw(args[0], world.ace_published_tag.value));
 		if (capture_group_reads && Config::GraphicsDebugDumpEnabled()) {
 			const auto location = world.ace_draw_location;
 			const auto folder = Config::GetShaderLogFolder() / "neo-world-raster" /
@@ -8773,6 +11125,39 @@ private:
 		};
 		const auto replay_start = now();
 		const auto status =
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+		    world.indexed_replay ? replay([&](auto* renderer, const auto* input, const auto* planes,
+		                                      char* message, size_t capacity) {
+			    const auto& indexed = *world.indexed_replay;
+			    struct IndexedReader {
+				    const WorldMrtInputs::IndexedReplay& indexed;
+				    const NeoGuestWorldMrtDraw& input;
+			    } context {indexed, *input};
+			    const auto read = +[](void* userdata, uint32_t kind, uint64_t address, uint8_t* output,
+			                          size_t bytes) -> int32_t {
+				    const auto& context = *static_cast<IndexedReader*>(userdata);
+				    const auto& indexed = context.indexed;
+				    const auto& remap = indexed.request.remap;
+				    const auto overlaps = [&](auto range) {
+					    return TargetsOverlap(address, bytes, range.address, range.bytes);
+				    };
+				    const bool retired = kind == NEO_GUEST_WORLD_MRT_INDEXED_READ_RETIRED_REMAP;
+				    if (retired ? address != remap.address || bytes != remap.bytes
+				                : std::ranges::any_of(g_world_visibility_arena_writes, overlaps)) {
+					    return 0;
+				    }
+				    if (!context.input.read(context.input.userdata, address, output, bytes)) {
+					    return 0;
+				    }
+				    return !retired || std::memcmp(output, indexed.remap_words.data(), bytes) == 0 ? 1 : 0;
+			    };
+			    const NeoGuestWorldMrtIndexedDraw draw {
+			        &indexed.request, input->gs, input->gs_dwords, input->ps, input->ps_dwords,
+			        indexed.indices.data(), indexed.indices.size(), read, &context,
+			    };
+			    return neo_renderer_execute_guest_world_mrt_indexed(renderer, &draw, planes, message, capacity);
+		    }, NeoGuestWorldMrtPlanesAceGrouped {}) :
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 		    world.ace_arena.bytes != 0u ? replay([&](auto* renderer, const auto* input, const auto* planes,
 		                                            char* message, size_t capacity) {
@@ -9236,6 +11621,7 @@ private:
 
 	const char* PrepareIndirectCull(const NeoQueue::IndirectCompute& dispatch, IndirectCullProfile profile) {
 		const bool static_transforms = profile == IndirectCullProfile::StaticTransforms;
+		const auto max_words = static_transforms ? 1140u : 996u;
 		const auto words = static_transforms ? 1064u : 968u;
 		const auto hash = static_transforms ? 0xb266c38aef99ada8ull : 0x1ea29c1ce16971ebull;
 		const auto threads = static_transforms ? 64u : 128u;
@@ -9248,7 +11634,7 @@ private:
 		    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0) != 0; })) {
 			return "native indirect cull has invalid program, argument provenance, or launch state";
 		}
-		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, words);
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, max_words);
 		if (!program || program->type != Prospero::ShaderBinaryType::kCs ||
 		    program->scratch_size_dwords != 0) {
 			return "native indirect cull has no verified zero-scratch program";
@@ -9257,20 +11643,34 @@ private:
 		const bool alternate_zero_groups = profile == IndirectCullProfile::ZeroGroupsOnly &&
 		                                   program->words.size() == 952u &&
 		                                   program->hash == 0xc5b4611a45379050ull;
-		if (!primary && !alternate_zero_groups) {
+		const bool plane_cull = dispatch.user_sgprs[4] == 0x18000020u && dispatch.user_sgprs[5] == 1u &&
+		                        program->words.size() == max_words &&
+		                        program->hash == (static_transforms ? 0x98c5f94028e214d7ull : 0x101ed3c17cd4be30ull) &&
+		                        !AliasesEarlierWrite(*dispatch.program_guest_va, max_words * sizeof(uint32_t));
+		if (!primary && !alternate_zero_groups && !plane_cull) {
 			return "native indirect cull has no verified zero-scratch program";
 		}
 		PreparedIndirectCull prepared {
 		    .dispatch = &dispatch,
-		    .profile = profile,
+		    .profile = plane_cull ? IndirectCullProfile::ZeroGroupsOnly : profile,
 		    .request = MakeImageRequest(dispatch, {}, dispatch.initiator),
 		    .program = std::move(*program),
 		    .args_address = dispatch.args_guest_va,
 		};
+#if defined(NEO_RENDERER_HAS_GUEST_STATIC_PLANE_CULL)
+		if (plane_cull && static_transforms) {
+			prepared.profile = IndirectCullProfile::StaticPlanes;
+		}
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_CLUSTER_CULL)
-		// The 128-thread register shape also admits a different shader for zero groups.
-		// Reserve C5B4 outputs only for a checked positive launch. Zero launches own no outputs.
-		if (alternate_zero_groups &&
+		const bool cluster_planes =
+#if defined(NEO_RENDERER_HAS_GUEST_CLUSTER_PLANE_CULL)
+		    plane_cull && !static_transforms;
+#else
+		    false;
+#endif
+		// Reserve clustered outputs only once ordered arguments prove a positive launch.
+		if ((alternate_zero_groups || cluster_planes) &&
 		    !AliasesPlannedTarget(prepared.args_address, sizeof(prepared.clustered_groups)) &&
 		    !AliasesRawWrite(prepared.args_address, sizeof(prepared.clustered_groups), m_completed_raw_write_count) &&
 		    ReadOrderedCullMemory(prepared.args_address, prepared.clustered_groups.data(), sizeof(prepared.clustered_groups)) &&
@@ -9278,7 +11678,7 @@ private:
 			if (!dispatch.user_sgprs[6] || !dispatch.user_sgprs[7]) {
 				return "native clustered cull has incomplete shader user data";
 			}
-			prepared.profile = IndirectCullProfile::Clustered;
+			prepared.profile = cluster_planes ? IndirectCullProfile::ClusterPlanes : IndirectCullProfile::Clustered;
 		}
 #endif
 		if (prepared.profile != IndirectCullProfile::ZeroGroupsOnly) {
@@ -9292,13 +11692,16 @@ private:
 
 	const char* PrepareCullRanges(PreparedIndirectCull& prepared) {
 		const auto& data = prepared.request.user_data;
+		const bool cull_planes = prepared.profile == IndirectCullProfile::StaticPlanes ||
+		                         prepared.profile == IndirectCullProfile::ClusterPlanes;
+		const auto flags = cull_planes ? 0x18000020u : 32u;
 		prepared.global_address = NeoPm4::DecodeAddress(data[0], data[1]);
 		prepared.local_address = NeoPm4::DecodeAddress(data[2], data[3]);
 		const auto capture_root = [&](uint64_t address, auto& root) {
 			return address != 0 && address % 8u == 0 && !AliasesEarlierWrite(address, sizeof(root)) &&
 			       LibKernel::Memory::TryCopyGuestMemory(address, root.data(), sizeof(root));
 		};
-		if (data[1] > 0xffffu || data[3] > 0xffffu || data[4] != 32u || data[5] != 1u ||
+		if (data[1] > 0xffffu || data[3] > 0xffffu || data[4] != flags || data[5] != 1u ||
 		    !capture_root(prepared.global_address, prepared.global) ||
 		    !capture_root(prepared.local_address, prepared.local)) {
 			return "native indirect cull has no checked static resource tables";
@@ -9385,7 +11788,8 @@ private:
 			return false;
 		}
 #if defined(NEO_RENDERER_HAS_GUEST_CLUSTER_CULL)
-		if (prepared.profile == IndirectCullProfile::Clustered && groups != prepared.clustered_groups) {
+		if ((prepared.profile == IndirectCullProfile::Clustered || prepared.profile == IndirectCullProfile::ClusterPlanes) &&
+		    groups != prepared.clustered_groups) {
 			m_error = "native clustered cull launch changed after output reservation";
 			return false;
 		}
@@ -9439,22 +11843,29 @@ private:
 			size_t remaining = 0;
 		} context {prepared};
 		std::filesystem::path capture_folder;
+		const bool cluster_planes = prepared.profile == IndirectCullProfile::ClusterPlanes;
+		auto& plane_cull_captured = m_plane_culls_captured[cluster_planes ? 1u : 0u];
+		bool capture_inputs = Config::GraphicsDebugDumpEnabled() && !plane_cull_captured &&
+		                      (prepared.profile == IndirectCullProfile::StaticPlanes || cluster_planes);
+		plane_cull_captured |= capture_inputs;
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
 		if (m_offscreen_world_color) {
 			const bool before_world = m_offscreen_world_color->completion.completed_replays == 0u;
 			// A direct world draw can precede the first cull that supplies color geometry.
 			const bool first_cull_after_world = !before_world && !m_world_cull_after_color_captured &&
-			                                    prepared.profile == IndirectCullProfile::StaticTransforms;
-			if (before_world || first_cull_after_world) {
-				m_world_cull_after_color_captured |= first_cull_after_world;
-				capture_folder = Config::GetShaderLogFolder() / "neo-world-cull" /
-				                 fmt::format("{:04}-{:012x}", m_next_indirect_cull, prepared.args_address);
-				Common::File::CreateDirectories(capture_folder);
-				context.capture.Create(capture_folder / "ordered-guest-reads.bin");
-				context.remaining = 16u * 1024u * 1024u;
-			}
+			                                    (prepared.profile == IndirectCullProfile::StaticTransforms ||
+			                                     prepared.profile == IndirectCullProfile::StaticPlanes);
+			m_world_cull_after_color_captured |= first_cull_after_world;
+			capture_inputs |= before_world || first_cull_after_world;
 		}
 #endif
+		if (capture_inputs) {
+			capture_folder = Config::GetShaderLogFolder() / "neo-world-cull" /
+			                 fmt::format("{:04}-{:012x}", m_next_indirect_cull, prepared.args_address);
+			Common::File::CreateDirectories(capture_folder);
+			context.capture.Create(capture_folder / "ordered-guest-reads.bin");
+			context.remaining = 16u * 1024u * 1024u;
+		}
 		const auto reader = [](void* user, uint64_t address, uint8_t* data, size_t bytes) -> int32_t {
 			auto& context = *static_cast<ReadContext*>(user);
 			const auto& plan = context.prepared;
@@ -9827,6 +12238,98 @@ private:
 	static NeoGuestImageOpRequest MakeImageRequest(const NeoQueue::DirectCompute& dispatch) {
 		return MakeImageRequest(dispatch, dispatch.launch.counts, dispatch.launch.initiator);
 	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_RGB10_CLEAR)
+	const char* PrepareRgb10Clear(const NeoQueue::DirectCompute& dispatch) {
+		constexpr size_t ShaderWords = 24u;
+		if (!dispatch.program_guest_va || AliasesEarlierWrite(*dispatch.program_guest_va, ShaderWords * sizeof(uint32_t)) ||
+		    std::ranges::any_of(dispatch.start, [](auto word) { return word.value_or(0u) != 0u; })) {
+			return "native RGB10 clear has invalid program backing or launch origin";
+		}
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, ShaderWords);
+		if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+		    program->words.size() != ShaderWords || program->hash != 0x271139a9a60b7524ull) {
+			return "native RGB10 clear requires the checked zero-scratch 2711 shader";
+		}
+		PreparedRgb10Clear prepared {&dispatch, MakeImageRequest(dispatch), std::move(*program)};
+		struct ReadContext {
+			const LiveGraphicsSubmission& submission;
+			std::array<ComputeSnapshot, 2>& inputs;
+			size_t count = 0;
+		};
+		ReadContext context {*this, prepared.inputs};
+		const auto read = [](void* user, uint64_t address, uint8_t* output, size_t bytes) -> int32_t {
+			auto& context = *static_cast<ReadContext*>(user);
+			if (context.count == context.inputs.size() || (bytes != 40u && bytes != 4u) ||
+			    context.submission.AliasesEarlierWrite(address, bytes) || !ReadOrderedCullMemory(address, output, bytes)) {
+				return 0;
+			}
+			context.inputs[context.count++] = {address, std::vector<uint8_t>(output, output + bytes)};
+			return 1;
+		};
+		NeoError error {};
+		const auto status = neo_renderer_validate_guest_rgb10_clear(
+		    &prepared.request, prepared.program.words.data(), prepared.program.words.size(), read, &context,
+		    &prepared.destination, error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native RGB10 clear preflight failed ({}) {}", status, error.data());
+			return m_error.c_str();
+		}
+		const auto [address, bytes] = prepared.destination;
+		if (context.count != prepared.inputs.size() || AliasesPlannedTarget(address, bytes) ||
+		    VideoOut::VideoOutNeoOverlapsRegisteredBuffer(address, bytes) ||
+		    TargetsOverlap(address, bytes, *dispatch.program_guest_va, ShaderWords * sizeof(uint32_t)) ||
+		    std::ranges::any_of(g_live_frames, [&](const auto& entry) {
+			    return TargetOverlapsRange(entry.first, entry.second, address, bytes);
+		    }) || !LibKernel::Memory::CheckGuestMemoryRange(address, bytes, false) ||
+		    !LibKernel::Memory::CheckGuestMemoryRange(address, bytes, true)) {
+			return "native RGB10 clear requires checked disjoint image backing";
+		}
+		m_earlier_writes.push_back({address, bytes});
+		m_rgb10_clears.push_back(std::move(prepared));
+		return nullptr;
+	}
+
+	bool DispatchRgb10Clear(const NeoQueue::DirectCompute& dispatch) {
+		if (m_next_rgb10_clear >= m_rgb10_clears.size() || m_rgb10_clears[m_next_rgb10_clear].dispatch != &dispatch) {
+			m_error = "native RGB10 clear did not match the preflight execution order";
+			return false;
+		}
+		auto& prepared = m_rgb10_clears[m_next_rgb10_clear];
+		const auto [address, bytes] = prepared.destination;
+		std::vector<uint8_t> storage(bytes);
+		if (!ReadOrderedCullMemory(address, storage.data(), storage.size())) {
+			m_error = "native RGB10 clear lost its checked image backing";
+			return false;
+		}
+		const auto read = [](void* user, uint64_t address, uint8_t* output, size_t bytes) -> int32_t {
+			const auto& inputs = static_cast<const PreparedRgb10Clear*>(user)->inputs;
+			const auto input = std::ranges::find_if(inputs, [&](const auto& snapshot) {
+				return snapshot.address == address && snapshot.bytes.size() == bytes;
+			});
+			if (input == inputs.end()) {
+				return 0;
+			}
+			std::memcpy(output, input->bytes.data(), bytes);
+			return 1;
+		};
+		NeoError error {};
+		const auto status = neo_renderer_execute_guest_rgb10_clear(
+		    g_live_renderer.get(), &prepared.request, prepared.program.words.data(), prepared.program.words.size(),
+		    read, &prepared, storage.data(), storage.size(), error.data(), error.size());
+		if (status != NEO_RENDERER_OK) {
+			m_error = fmt::format("native RGB10 clear replay failed ({}) {}", status, error.data());
+			return false;
+		}
+		if (!LibKernel::Memory::TryCopyToGuestMemory(address, storage.data(), storage.size())) {
+			m_error = "native RGB10 clear could not publish its checked guest image";
+			return false;
+		}
+		++m_next_rgb10_clear;
+		LogNeoVerbose("Neo guest completed native 2711 RGB10 clear to {:#x} ({} bytes)\n", address, storage.size());
+		return true;
+	}
+#endif
 
 #if defined(NEO_RENDERER_HAS_GUEST_VOLUME)
 	static const VolumeReadSnapshots::Window* FindVolumeSnapshot(const VolumeReadSnapshots& snapshots,
@@ -10730,14 +13233,21 @@ private:
 		    AliasesRawWrite(views.depth_metadata.address, views.depth_metadata.bytes, htile->write_index + 1u)) {
 			return "native depth pyramid needs exact depth ranges and an ordered HTILE update";
 		}
-		if (m_point_depth_planes) {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+		const std::array world_depth {NeoWorldMrt::Range {views.depth.address, views.depth.bytes}};
+		const bool reads_world_depth =
+		    HasCurrentWorldHtile(*htile) && HasCurrentWorldWrites(world_depth, *m_completed_world_depth_write);
+#else
+		constexpr bool reads_world_depth = false;
+#endif
+		if (!reads_world_depth && m_point_depth_planes) {
 			const auto& planes = *m_point_depth_planes;
 			if (views.depth.address != planes.z || views.depth_metadata.address != planes.htile ||
 			    htile->write_index <= planes.htile_write_index ||
 			    AliasesRawWrite(views.depth.address, views.depth.bytes, planes.htile_write_index + 1u)) {
 				return "native depth pyramid requires completed point depth";
 			}
-		} else {
+		} else if (!reads_world_depth) {
 			const auto& depth = views.depth;
 			if (!htile->follows_zero_htile_clear ||
 			    AliasesEarlierWrite(depth.address, depth.bytes) ||
@@ -13127,6 +15637,23 @@ private:
 		       LibKernel::Memory::CheckGuestMemoryRange(view.mip_metadata.address, view.mip_metadata.bytes, false);
 	}
 
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+	bool HasCompletedRectangleCopyWorldSource(const NeoGuestImageCopyView& view) const {
+		using Prospero::BufferFormat;
+		const std::array<NeoWorldMrt::Range, 2> ranges {{
+		    {view.mip.address, view.mip.bytes}, {view.mip_metadata.address, view.mip_metadata.bytes},
+		}};
+		return std::ranges::any_of(m_completed_world_colors, [&](const auto& completed) {
+			// The copy uses an RGBA8_UINT view of the storage bytes. Both of
+			// these render formats share that layout, whereas RG16 does not.
+			return completed && completed->write_mask == 0xfu &&
+			       (completed->format == BufferFormat::k8_8_8_8Srgb ||
+			        completed->format == BufferFormat::k8_8_8_8UNorm) &&
+			       HasCurrentWorldWrites(ranges, completed->write_index);
+		});
+	}
+#endif
+
 	std::optional<uint8_t> ReadRectangleCopyDccKey(const NeoGuestBufferRange& range, bool source) {
 		std::array<uint8_t, RectangleCopyDccBytes> metadata;
 		if (range.bytes != metadata.size() ||
@@ -13203,6 +15730,13 @@ private:
 			}
 		} else if (!rectangle) {
 			return "native image copy source has no earlier complete color mip";
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+		} else if (HasCompletedRectangleCopyWorldSource(src)) {
+			if (!HasPrivateRectangleCopyView(src)) {
+				return "native rectangular mip copy world source requires checked disjoint backing";
+			}
+			prepared.copy_source_dcc_key = 0xffu;
+#endif
 		} else {
 			const auto current = g_live_frames.find(src.mip.address);
 			const auto following = FollowingDccClear(src.mip_metadata.address, src.mip_metadata.bytes);
@@ -14196,9 +16730,13 @@ private:
 		}
 		const auto& cx = draw.context;
 		const auto tl = cx.Value(PA_SC_GENERIC_SCISSOR_TL).value_or(0u);
+		const auto br = cx.Value(PA_SC_GENERIC_SCISSOR_BR);
 		const auto band = (tl >> 16u) & 0x7fffu;
-		if (band < 14u || band > 64u || tl != (0x80000000u | (band << 16u)) ||
-		    cx.Value(PA_SC_GENERIC_SCISSOR_BR) != (((DepthHeight - band) << 16u) | DepthWidth) ||
+		// The checked screen and viewport scissors bound this unrestricted generic scissor.
+		const bool unrestricted = tl == 0x80000000u && br == 0x3fff3fffu;
+		const bool letterboxed = band >= 14u && band <= 64u && tl == (0x80000000u | (band << 16u)) &&
+		    br == (((DepthHeight - band) << 16u) | DepthWidth);
+		if ((!unrestricted && !letterboxed) ||
 		    cx.Value(DB_RENDER_CONTROL).value_or(0u) != 0u || cx.Value(DB_COUNT_CONTROL).value_or(0u) != 0u ||
 		    cx.Value(PA_SC_AA_CONFIG).value_or(0u) != 0u ||
 		    cx.Value(CB_COLOR_CONTROL).value_or(0x00cc0010u) != 0x00cc0010u) {
@@ -14317,9 +16855,6 @@ private:
 		if (const char* error = CheckWorldAttachments(world, true)) {
 			return error;
 		}
-		if (world.expanded_colors[0]) {
-			return "native motion vector draw requires its ordered compressed RG16 initializer";
-		}
 		if (!TileListShaderInputsDisjoint(prepared, ranges)) {
 			return "native motion vector shader overlaps an attachment or earlier producer";
 		}
@@ -14346,7 +16881,8 @@ private:
 		const size_t write_index = m_earlier_writes.size();
 		m_earlier_writes.push_back({color.color.address, color.color.bytes});
 		m_earlier_writes.push_back({color.dcc.address, color.dcc.bytes});
-		prepared.tile_list_color.emplace(PreparedDraw::TileListColor {attachments, write_index, std::move(plan)});
+		prepared.tile_list_color.emplace(
+		    PreparedDraw::TileListColor {attachments, write_index, world.expanded_colors[0], std::move(plan)});
 		m_draws.push_back(std::move(prepared));
 		return nullptr;
 	}
@@ -14362,8 +16898,15 @@ private:
 		};
 		if (!read(color.color, tiled) || !read(color.dcc, dcc) ||
 		    !read(attachments.depth, depth) || !read(attachments.stencil, stencil) ||
-		    !read(attachments.htile, htile) || !NeoWorldMrt::CheckInitialColor(color, dcc, tiled)) {
+		    !read(attachments.htile, htile)) {
 			m_error = "native motion vector draw lost its ordered color or depth/stencil backing";
+			return false;
+		}
+		const bool valid_color = input.expanded_color
+		    ? std::ranges::all_of(dcc, [](uint8_t value) { return value == 0xffu; })
+		    : NeoWorldMrt::CheckInitialColor(color, dcc, tiled);
+		if (!valid_color) {
+			m_error = "native motion vector draw lost its ordered RG16 metadata";
 			return false;
 		}
 		std::vector<uint8_t> linear_z(NeoWorldMrt::LogicalColorBytes);
@@ -14374,6 +16917,15 @@ private:
 		std::vector<uint32_t> rg16(NeoWorldMrt::LogicalColorBytes / sizeof(uint32_t), color.clear_word);
 		auto* linear_color = reinterpret_cast<uint8_t*>(rg16.data());
 		NeoError error {};
+		if (input.expanded_color) {
+			const auto detile = neo_renderer_detile_guest_rgba8(
+			    DepthWidth, DepthHeight, 0u, tiled.data(), tiled.size(), linear_color,
+			    NeoWorldMrt::LogicalColorBytes, error.data(), error.size());
+			if (detile != NEO_RENDERER_OK) {
+				m_error = fmt::format("native motion vector draw could not detile RG16 ({}) {}", detile, error.data());
+				return false;
+			}
+		}
 		const auto status = neo_renderer_execute_guest_tile_list_color(
 		    g_live_renderer.get(), input.plan.get(), linear_color, NeoWorldMrt::LogicalColorBytes,
 		    linear_z.data(), linear_z.size(), stencil.data(), stencil.size(), error.data(), error.size());
@@ -14397,8 +16949,8 @@ private:
 			m_error = "native motion vector draw could not publish its color and DCC";
 			return false;
 		}
-		// The same RG16 plane is bound as CB2 or CB4 by subsequent world passes.
-		m_completed_world_colors[4u] = CompletedWorldColor {color.format, color.write_mask, input.write_index};
+		m_completed_world_colors[WorldColorHistorySlot(attachments, 0u)] =
+		    CompletedWorldColor {color.format, color.write_mask, input.write_index};
 		LogNeoVerbose("Neo guest completed native motion vector draw to {:#x} ({}x{})\n",
 		              color.color.address, DepthWidth, DepthHeight);
 		return true;
@@ -14598,6 +17150,11 @@ private:
 		CaptureWorldRasterBacking(draw);
 #endif
 #if defined(NEO_RENDERER_HAS_GUEST_CULL) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_16D7)
+		if (NeoWorldMrt::PaletteColorDiagnosticRaster(draw)) {
+			return PrepareWorldDirect(draw);
+		}
+#endif
 		if (NeoWorldMrt::IsDirectPalette(draw)) {
 			return PrepareWorldDirect(draw);
 		}
@@ -14608,6 +17165,21 @@ private:
 #endif
 		if (draw.location.header == 0xc0012d00u && draw.gs.rsrc1 == 0x022c0250u && draw.ps.rsrc1 == 0x022c0208u) {
 			return PrepareWorldDirect(draw);
+		}
+#endif
+#if defined(NEO_RENDERER_HAS_GPU_DEPTH_ATLAS_VALIDATION) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+		if (const auto* profile = GetDepthAtlasTableProfile(draw)) {
+			constexpr size_t PsWords = 12u;
+			auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, profile->words);
+			auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, PsWords);
+			if (!gs || !ps || gs->type != Prospero::ShaderBinaryType::kGs ||
+			    ps->type != Prospero::ShaderBinaryType::kPs ||
+			    gs->words.size() != profile->words || ps->words.size() != PsWords ||
+			    gs->scratch_size_dwords != 0u || ps->scratch_size_dwords != 0u ||
+			    gs->hash != profile->hash || ps->hash != StartupPixelHash) {
+				return "native table-backed depth atlas has no verified zero-scratch GS/PS pair";
+			}
+			return PrepareDepthAtlas({&draw, NativeDrawKind::DepthAtlas, std::move(*gs), std::move(*ps), 0}, profile);
 		}
 #endif
 		auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, MaxNativeGsWords);
@@ -14979,11 +17551,23 @@ private:
 #endif
 
 #if defined(NEO_RENDERER_HAS_GPU_DEPTH_ATLAS_VALIDATION)
-	static bool HasDepthAtlasRaster(const NeoGraphics::FirstDraw& draw) {
+	struct DepthAtlasTableProfile {
+		uint32_t rsrc1;
+		uint32_t max_points;
+		size_t words;
+		uint64_t hash;
+	};
+
+	static bool HasDepthAtlasRaster(const NeoGraphics::FirstDraw& draw, const DepthAtlasTableProfile* table) {
+		if (table && (draw.vertex_count > table->max_points ||
+		              draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + 10u) != 0u)) {
+			return false;
+		}
 		if (draw.indices || draw.vertex_count == 0u || draw.instance_count != 1u ||
 		    draw.location.header != 0xc0012d00u || draw.primitive_type != 1u || draw.initiator != 2u ||
 		    draw.shader_stages != 0x82030u || draw.gs_back_program_guest_va != 0 ||
-		    draw.gs.rsrc1 != 0x022c01c3u || draw.gs.rsrc2 != 0x00090012u ||
+		    draw.gs.rsrc1 != (table ? table->rsrc1 : 0x022c01c3u) ||
+		    draw.gs.rsrc2 != (table ? 0x00090016u : 0x00090012u) ||
 		    draw.ps.rsrc1 != 0x022c0000u || draw.ps.rsrc2 != 4u || draw.color0.write_mask != 0 ||
 		    draw.uconfig.Value(Pm4::GE_CNTL) != 0x201u || draw.uconfig.Value(Pm4::GE_USER_VGPR_EN) != 0u ||
 		    draw.uconfig.Value(Pm4::GE_INDX_OFFSET) != 0u ||
@@ -15026,6 +17610,22 @@ private:
 		return std::ranges::all_of(context, [&](const auto& reg) { return draw.context.Value(reg.first) == reg.second; });
 	}
 
+#if defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+	static const DepthAtlasTableProfile* GetDepthAtlasTableProfile(const NeoGraphics::FirstDraw& draw) {
+		static constexpr std::array profiles {
+		    DepthAtlasTableProfile {0x022c014au, 128u, 644u, 0x10d452c232b244acull},
+#if defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_WEIGHTED)
+		    DepthAtlasTableProfile {0x022c010au, 143u, 812u, 0x8d0f94fdc0135705ull},
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_703E)
+		    DepthAtlasTableProfile {0x022c01c3u, 172u, 300u, 0x703e50a6d2352bfbull},
+#endif
+		};
+		const auto found = std::ranges::find(profiles, draw.gs.rsrc1, &DepthAtlasTableProfile::rsrc1);
+		return found != profiles.end() && HasDepthAtlasRaster(draw, &*found) ? &*found : nullptr;
+	}
+#endif
+
 	static bool DepthAtlasOverlaps(const PreparedDraw::DepthAtlas& atlas, uint64_t address, size_t bytes) {
 		return TargetsOverlap(atlas.z, NeoDepthAtlasTile::TiledBytes, address, bytes) ||
 		       TargetsOverlap(atlas.htile, NeoDepthAtlasTile::HtileBytes, address, bytes);
@@ -15043,10 +17643,10 @@ private:
 		return 1;
 	}
 
-	const char* PrepareDepthAtlas(PreparedDraw prepared) {
+	const char* PrepareDepthAtlas(PreparedDraw prepared, const DepthAtlasTableProfile* table = nullptr) {
 		using namespace NeoDepthAtlasTile;
 		const auto& draw = *prepared.draw;
-		if (!m_pending_color_replacements.empty() || !HasDepthAtlasRaster(draw)) {
+		if (!m_pending_color_replacements.empty() || !HasDepthAtlasRaster(draw, table)) {
 			return "native depth atlas draw differs from the captured point raster profile";
 		}
 		const auto base = [&](uint32_t low, uint32_t high) -> std::optional<uint64_t> {
@@ -15103,21 +17703,30 @@ private:
 		    shader_overlaps(draw.ps.program_guest_va, prepared.ps.words.size())) {
 			return "native depth atlas shader overlaps an attachment or planned write";
 		}
-		for (uint32_t n = 0; n < std::size(atlas.request.gs_user_data); ++n) {
+		std::span<uint32_t> gs_users {atlas.request.gs_user_data};
+#if defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+		if (table) {
+			auto& request = atlas.table_request.emplace();
+			request.struct_size = sizeof(request);
+			request.vertex_count = draw.vertex_count;
+			gs_users = request.gs_user_data;
+		}
+#endif
+		for (uint32_t n = 0; n < gs_users.size(); ++n) {
 			const auto word = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + n);
 			if (!word) return "native depth atlas requires the complete GS user registers";
-			atlas.request.gs_user_data[n] = *word;
+			gs_users[n] = *word;
 		}
-		// The 244-point atlas draw describes 0x132328 bytes across the five checked ranges.
 		struct ReadContext {
 			const LiveGraphicsSubmission& submission;
 			PreparedDraw::DepthAtlas& atlas;
 			size_t remaining;
-		} read_context {*this, atlas, 0x134000u};
+			size_t max_ranges;
+		} read_context {*this, atlas, table ? 0x200000u : 0x134000u, table ? 32u : 5u};
 		const auto capture = +[](void* user, uint64_t address, uint8_t* data, size_t bytes) -> int32_t {
 			auto& context = *static_cast<ReadContext*>(user);
 			if (ReadDepthAtlasSnapshot(&context.atlas, address, data, bytes)) return 1;
-			if (bytes == 0 || bytes > context.remaining || context.atlas.inputs.size() == 5u ||
+			if (bytes == 0 || bytes > context.remaining || context.atlas.inputs.size() == context.max_ranges ||
 			    DepthAtlasOverlaps(context.atlas, address, bytes) || context.submission.AliasesEarlierWrite(address, bytes) ||
 			    !ReadOrderedCullMemory(address, data, bytes)) {
 				return 0;
@@ -15127,9 +17736,15 @@ private:
 			return 1;
 		};
 		NeoError error {};
-		const auto status = neo_renderer_validate_guest_depth_atlas_native(
-		    g_live_renderer.get(), &atlas.request, prepared.gs.words.data(), prepared.gs.words.size(), prepared.ps.words.data(),
-		    prepared.ps.words.size(), capture, &read_context, error.data(), error.size());
+		const auto status =
+#if defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+		    atlas.table_request ? neo_renderer_validate_guest_depth_atlas_table(
+		        g_live_renderer.get(), &*atlas.table_request, prepared.gs.words.data(), prepared.gs.words.size(),
+		        prepared.ps.words.data(), prepared.ps.words.size(), capture, &read_context, error.data(), error.size()) :
+#endif
+		    neo_renderer_validate_guest_depth_atlas_native(
+		        g_live_renderer.get(), &atlas.request, prepared.gs.words.data(), prepared.gs.words.size(),
+		        prepared.ps.words.data(), prepared.ps.words.size(), capture, &read_context, error.data(), error.size());
 		if (status != NEO_RENDERER_OK) {
 			m_error = fmt::format("native depth atlas draw preflight failed ({}): {}", status, error.data());
 			return m_error.c_str();
@@ -15151,10 +17766,17 @@ private:
 			return false;
 		}
 		NeoError error {};
-		const auto status = neo_renderer_execute_guest_depth_atlas(
-		    g_live_renderer.get(), &atlas.request, prepared.gs.words.data(), prepared.gs.words.size(),
-		    prepared.ps.words.data(), prepared.ps.words.size(), ReadDepthAtlasSnapshot, &atlas,
-		    logical.data(), logical.size(), error.data(), error.size());
+		const auto status =
+#if defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+		    atlas.table_request ? neo_renderer_execute_guest_depth_atlas_table(
+		        g_live_renderer.get(), &*atlas.table_request, prepared.gs.words.data(), prepared.gs.words.size(),
+		        prepared.ps.words.data(), prepared.ps.words.size(), ReadDepthAtlasSnapshot, &atlas,
+		        logical.data(), logical.size(), error.data(), error.size()) :
+#endif
+		    neo_renderer_execute_guest_depth_atlas(
+		        g_live_renderer.get(), &atlas.request, prepared.gs.words.data(), prepared.gs.words.size(),
+		        prepared.ps.words.data(), prepared.ps.words.size(), ReadDepthAtlasSnapshot, &atlas,
+		        logical.data(), logical.size(), error.data(), error.size());
 		if (status != NEO_RENDERER_OK) {
 			m_error = fmt::format("native depth atlas draw failed ({}): {}", status, error.data());
 			return false;
@@ -17611,6 +20233,10 @@ private:
 #endif
 	std::unordered_map<uint64_t, PendingColorReplacement> m_pending_color_replacements;
 	std::vector<NeoLutResources::Range>  m_earlier_writes;
+#if defined(NEO_RENDERER_HAS_GUEST_RGB10_CLEAR)
+	std::vector<PreparedRgb10Clear> m_rgb10_clears;
+	size_t m_next_rgb10_clear = 0;
+#endif
 	struct LocalPm4Write {
 		size_t index;
 		NeoQueue::SnapshotRange root;
@@ -17669,6 +20295,20 @@ private:
 	std::vector<PreparedWorklist> m_worklists;
 	size_t m_next_worklist = 0;
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+	std::optional<TileListInitializerSequence> m_tile_list_initializers;
+	std::optional<size_t> m_tile_list_pitch_write_index;
+	bool m_tile_list_pitch_dma_completed = false;
+	size_t m_next_tile_list_initializer = 0u;
+	std::optional<PreparedTileListInitializer> m_prepared_tile_list_initializer;
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP)
+	std::optional<NeoQueue::SnapshotRange> m_tile_list_raster_setup_label;
+	std::optional<PreparedTileListRasterSetup> m_prepared_tile_list_raster_setup;
+#endif
+	std::optional<RetiredTileListSetup> m_first_tile_list_setup;
+#endif
+
 #if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST)
 	std::optional<PreparedTileList> m_tile_list;
 #endif
@@ -17676,6 +20316,39 @@ private:
 	std::vector<PreparedIndirectCull> m_indirect_culls;
 	size_t m_next_indirect_cull = 0;
 	bool m_cull_outputs_captured = false;
+	std::array<bool, 2> m_plane_culls_captured {};
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS)
+	struct AceBvhWork {
+		uint32_t remaining_triangles;
+		size_t next_write;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+		uint32_t total_triangles = 0u;
+		size_t upload_write_end = 0u;
+		uint64_t morton_base = 0u;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_SORT) && defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY)
+		const NeoQueue::WriteData* upload = nullptr;
+		std::span<const NeoQueue::OrderedOperation> upload_prefix {};
+#endif
+		std::vector<const NeoQueue::DirectCompute*> bounds_slices {};
+		size_t next_morton_slice = 0u;
+		uint32_t next_morton_triangle = 0u;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM) || defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+		std::vector<size_t> morton_writes {};
+#endif
+#endif
+	};
+	std::unordered_map<uint64_t, AceBvhWork> m_ace_bvh_work;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON) && defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+	struct AceBvhSortTable {
+		uint64_t bytes;
+		uint64_t work_address;
+		size_t upload_write_end;
+		size_t next_write;
+		unsigned next_pass = 0u;
+	};
+	std::unordered_map<uint64_t, AceBvhSortTable> m_ace_bvh_sort_tables;
+#endif
+#endif
 	std::optional<CompletedCull> m_completed_cull;
 	std::optional<CullCheckpoint> m_cull_checkpoint;
 	std::vector<CheckpointPoint> m_checkpoint_points;
@@ -17685,6 +20358,10 @@ private:
 	bool m_world_cull_after_color_captured = false;
 	std::array<std::optional<CompletedWorldColor>, NeoWorldMrt::MaxColors> m_completed_world_colors;
 	std::optional<size_t> m_completed_world_depth_write;
+#if defined(NEO_RENDERER_HAS_GUEST_STENCIL_MATERIAL) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_RECTANGLE)
+	std::vector<PreparedWorldMaterialResolve> m_world_material_resolves;
+	size_t m_next_world_material_resolve = 0;
+#endif
 #if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_COLOR)
 	std::optional<size_t> m_completed_tile_list_stencil_write;
 #endif
@@ -17852,6 +20529,9 @@ void CaptureRejectedNeoOrder(const NeoQueue::Plan& plan, uint64_t submission_gue
 		} else if (const auto* copy = std::get_if<NeoQueue::DmaCopy>(&operation.value)) {
 			fmt::format_to(std::back_inserter(output), " source={:#x} destination={:#x} bytes={:#x}",
 			               copy->source, copy->destination, copy->bytes);
+		} else if (const auto* write = std::get_if<NeoQueue::WriteData>(&operation.value)) {
+			fmt::format_to(std::back_inserter(output), " control={:#x} destination={:#x} bytes={:#x}",
+			               write->control, write->destination, write->Bytes());
 		} else if (const auto* draw = std::get_if<NeoQueue::IndexedIndirectDraw>(&operation.value)) {
 			fmt::format_to(std::back_inserter(output),
 			               " args={:#x} indices={:#x} capacity={} GS={:#x} PS={:#x}",
@@ -18070,11 +20750,19 @@ bool IsSupportedVisibilityProducerRun(std::span<const VisibilityDispatchProfile>
 		return fold && sequence_is({7u}); // 70F0 completes visibility before Fold.
 	}
 	if (!fold) {
-		return sequence_is({4u}) || sequence_is({4u, 8u}); // BFE7 and optional 9647.
+		return sequence_is({4u}) || sequence_is({4u, 8u}) || sequence_is({8u});
 	}
-	if (sequence_is({8u}) || sequence_is({7u, 8u}) || sequence_is({4u, 7u}) ||
-	    sequence_is({4u, 7u, 8u}) || sequence_is({4u, 2u, 7u, 8u}) ||
-	    sequence_is({4u, 2u, 7u, 6u, 8u}) || sequence_is({4u, 3u, 5u, 6u, 7u, 8u})) {
+	if (sequence_is({4u}) || sequence_is({8u}) || sequence_is({7u, 8u}) ||
+	    sequence_is({4u, 3u}) || sequence_is({3u, 4u}) ||
+	    sequence_is({4u, 7u}) || sequence_is({4u, 8u}) || sequence_is({4u, 7u, 8u}) ||
+	    sequence_is({4u, 3u, 8u}) || sequence_is({3u, 4u, 8u}) || sequence_is({4u, 6u, 8u}) ||
+	    sequence_is({4u, 6u, 7u}) || sequence_is({4u, 7u, 6u}) ||
+	    sequence_is({4u, 3u, 6u, 8u}) || sequence_is({4u, 6u, 7u, 8u}) || sequence_is({4u, 7u, 6u, 8u}) ||
+	    sequence_is({2u, 4u, 7u}) || sequence_is({4u, 2u, 7u, 8u}) || sequence_is({4u, 3u, 6u, 7u, 8u}) ||
+	    sequence_is({4u, 5u, 6u, 7u, 8u}) || sequence_is({4u, 6u, 5u, 7u, 8u}) ||
+	    sequence_is({4u, 2u, 7u, 6u, 8u}) || sequence_is({2u, 4u, 7u, 6u, 8u}) ||
+	    sequence_is({4u, 2u, 7u, 6u, 5u, 8u}) ||
+	    sequence_is({4u, 3u, 5u, 6u, 7u, 8u}) || sequence_is({4u, 3u, 7u, 5u, 6u, 8u})) {
 		return true;
 	}
 	// The weighted queues carry three distinct initial producers, then a
@@ -18110,9 +20798,15 @@ std::optional<VisibilitySequence> MatchVisibilityQueue(const NeoQueue::Plan& pla
 
 	const auto* wait = std::get_if<Wait>(&operations.front().value);
 	const auto encoded_label = NeoPm4::DecodeAddress(commands[3], commands[2] & 0xffffu);
+	constexpr uint64_t StartLabelBase = 0x1004270000ull;
+	constexpr std::array<uint64_t, 26> StartLabelOffsets {
+	    0x8780u, 0x87c0u, 0x8860u, 0x88e0u, 0x89c0u, 0x8a00u, 0x8ba0u, 0x8c60u, 0x8d20u,
+	    0x8d60u, 0x8da0u, 0x8de0u, 0x8e20u, 0x8e60u, 0x8ea0u, 0x8ee0u, 0x8f20u, 0x8f60u,
+	    0x8fa0u, 0x8fe0u, 0x9020u, 0x9060u, 0x90a0u, 0x90e0u, 0x9120u, 0x9160u};
 	if (!wait || operations.front().location.header != 0xc0053c00u ||
 	    wait->address != encoded_label ||
-	    (encoded_label != 0x1004278d20ull && encoded_label != 0x1004279120ull) ||
+	    encoded_label < StartLabelBase ||
+	    std::ranges::find(StartLabelOffsets, encoded_label - StartLabelBase) == StartLabelOffsets.end() ||
 	    wait->bytes != 4u || wait->reference == 0 || wait->mask != UINT32_MAX ||
 	    wait->poll_interval != 0x19u || wait->comparison != WaitComparison::AtLeast || wait->preflight_gate) {
 		return std::nullopt;
@@ -18224,17 +20918,26 @@ std::optional<VisibilitySequence> MatchVisibilityQueue(const NeoQueue::Plan& pla
 	}
 
 	const auto releases_match = [&](size_t i, uint32_t control, uint32_t actions,
-	                                NeoGuestBufferRange range, ReleaseData data, uint64_t value) {
+	                                NeoGuestBufferRange range, ReleaseData data, std::optional<uint64_t> value) {
 		const auto& operation = operations[i];
 		const auto* release = std::get_if<Release>(&operation.value);
 		return release && operation.location.header == 0xc0064900u && !release->interrupt_context &&
 		       release->barrier.kind == BarrierKind::ReleaseMemory && release->barrier.control == control && release->barrier.actions == actions &&
 		       release->barrier.address == range.address && release->barrier.size == range.bytes &&
-		       release->data == data && release->value == value;
+		       release->data == data && (!value || release->value == *value);
 	};
 	if (operations.size() - cursor != 2u ||
-	    !releases_match(cursor, 0x528u, 0x20010000u, {wait->address + 0x20u, 4u}, ReleaseData::Immediate32, wait->reference) ||
-	    !releases_match(cursor + 1u, 0x630e528u, 0x40010000u, {0x1055c00020ull, 8u}, ReleaseData::Immediate64, 1u)) {
+	    !releases_match(cursor, 0x528u, 0x20010000u, {wait->address + 0x20u, 4u}, ReleaseData::Immediate32, wait->reference)) {
+		return std::nullopt;
+	}
+	// The guest rotates completion labels and advances their signal values across submissions.
+	constexpr std::array CompletionLabels {
+	    0x1055c00020ull, 0x1055c00040ull, 0x1055c00060ull, 0x1055c00080ull,
+	    0x1055c000a0ull, 0x1055c000c0ull, 0x1055c000e0ull};
+	const auto* completion = std::get_if<Release>(&operations[cursor + 1u].value);
+	if (!completion || std::ranges::find(CompletionLabels, completion->barrier.address) == CompletionLabels.end() ||
+	    !releases_match(cursor + 1u, 0x630e528u, 0x40010000u, {completion->barrier.address, 8u},
+	                    ReleaseData::Immediate64, std::nullopt)) {
 		return std::nullopt;
 	}
 	return dispatches;
@@ -18940,6 +21643,15 @@ void CaptureVisibilityArenaWriters(const NeoVisibility::Staging& staging, const 
 		                capture_writes(compact, "compact write", 128u, MaxSpans) ? "complete" : "truncated");
 	}
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+	for (const auto& record: g_visibility_indexed_receipts) {
+		const auto& source = record.source;
+		manifest.Printf("Indexed instances generation %" PRIu64 " phase %u shader %016" PRIx64
+		                " count 0x%" PRIx64 " value %u remap 0x%" PRIx64 "+%" PRIu64 "\n",
+		                record.generation, source.phase, source.producer, source.count.address, source.instances,
+		                source.remap.address, source.remap.bytes);
+	}
+#endif
 	for (const auto& entry: g_world_visibility_compact) {
 		manifest.Printf("Compact draw arguments 0x%" PRIx64 " token 0x%" PRIx64 " value 0x%08x "
 		                "storage 0x%" PRIx64 "+%" PRIu64 " entry 0x%" PRIx64 " word 0x%08x\n",
@@ -18958,10 +21670,24 @@ void CaptureVisibilityArenaWriters(const NeoVisibility::Staging& staging, const 
 	}
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 	for (const auto& record: g_world_visibility_folded_compact) {
-		manifest.Printf("Folded compact draw arguments 0x%" PRIx64 " tag 0x%" PRIx64 " value 0x%08x "
-		                "storage 0x%" PRIx64 "+%" PRIu64 " entry 0x%" PRIx64 " word 0x%08x\n",
-		                record.tag.args_address, record.tag.address, record.tag.value, record.storage.address,
-		                record.storage.bytes, record.entry.address, record.word);
+		if (record.entry.bytes == 0u) {
+			manifest.Printf("Folded empty draw args 0x%" PRIx64 " tag 0x%" PRIx64 " value 0x%08x\n",
+			                record.tag.args_address, record.tag.address, record.tag.value);
+		} else if (record.entry.bytes == sizeof(uint32_t)) {
+			manifest.Printf("Folded compact draw arguments 0x%" PRIx64 " tag 0x%" PRIx64 " value 0x%08x "
+			                "storage 0x%" PRIx64 "+%" PRIu64 " entry 0x%" PRIx64 " word 0x%08x\n",
+			                record.tag.args_address, record.tag.address, record.tag.value, record.storage.address,
+			                record.storage.bytes, record.entry.address, record.words[0]);
+		} else {
+			manifest.Printf("Folded compact draw list args 0x%" PRIx64 " points %u tag 0x%" PRIx64 " value 0x%08x "
+			                "storage 0x%" PRIx64 "+%" PRIu64 " entries 0x%" PRIx64 "+%" PRIu64 " words",
+			                record.tag.args_address, record.vertices, record.tag.address, record.tag.value, record.storage.address,
+			                record.storage.bytes, record.entry.address, record.entry.bytes);
+			for (const auto word: record.Words()) {
+				manifest.Printf(" %08x", word);
+			}
+			manifest.Printf("\n");
+		}
 	}
 #endif
 #endif
@@ -18995,6 +21721,24 @@ std::optional<std::string> RetireVisibilityDispatch(NeoVisibility::Staging& stag
 	if (!staging.Retire(writes)) {
 		return staging.Error();
 	}
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+	if (NeoVisibility::IsIndexedInstanceProducer(hash)) {
+		const auto count = neo_renderer_guest_visibility_indexed_receipt_count(output.get());
+		if (count != 0u && count <= writes.size()) {
+			std::vector<NeoGuestVisibilityIndexedReceipt> receipts(count);
+			bool readable = true;
+			for (size_t i = 0; i < count; ++i) {
+				if (neo_renderer_guest_visibility_indexed_receipt(output.get(), i, &receipts[i]) != NEO_RENDERER_OK) {
+					readable = false;
+					break;
+				}
+			}
+			if (readable) {
+				staging.RetainIndexedReceipts(hash, receipts);
+			}
+		}
+	}
+#endif
 	if (appends) {
 		append_count = groups[0];
 	}
@@ -19094,6 +21838,53 @@ std::optional<VisibilityIndirectBindings> ResolveVisibilityIndirectBindings(
 	}
 	return VisibilityIndirectBindings {*atomics, *compact};
 }
+
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF)
+void RememberVisibilityCompactEmpty(const NeoVisibility::Staging& staging, const VisibilitySequence& dispatches,
+                                    NeoGuestBufferRange arena, NeoGuestBufferRange counts,
+                                    NeoGuestBufferRange atomics, std::span<const uint8_t> atomics_before,
+                                    const NeoQueue::Release& release32, const NeoQueue::Release& release64) {
+	constexpr uint64_t AllocatorHash = 0x54440fa51594a0f0ull;
+	constexpr size_t WordBytes = sizeof(uint32_t);
+	constexpr size_t ArgsBytes = sizeof(Pm4::DrawIndirectCommand);
+	constexpr std::array<uint32_t, 4> Empty {0u, 1u, 0u, 0u};
+	constexpr size_t MaxRows = 4096u;
+	if (counts.bytes % WordBytes != 0u || counts.bytes / WordBytes > MaxRows ||
+	    !VisibilityContains(arena, atomics) || atomics.bytes != counts.bytes / WordBytes * ArgsBytes ||
+	    atomics_before.size() != atomics.bytes) {
+		return;
+	}
+	const auto aliases_release = [&](NeoGuestBufferRange range) {
+		return VisibilityRangesOverlap(range, {release32.barrier.address, release32.barrier.size}) ||
+		       VisibilityRangesOverlap(range, {release64.barrier.address, release64.barrier.size});
+	};
+	const bool complete = staging.VisitCommittedWrites(counts, MaxRows,
+	    [&](NeoGuestBufferRange range, VisibilityRole role, uint32_t ordinal, std::span<const uint8_t> bytes) {
+		    if (role != VisibilityRole::Counts || ordinal >= dispatches.size() || dispatches[ordinal].hash != AllocatorHash ||
+		        (range.address - counts.address) % WordBytes != 0u || bytes.size() % WordBytes != 0u) {
+			    return;
+		    }
+		    for (size_t offset = 0; offset < bytes.size(); offset += WordBytes) {
+			    uint32_t value;
+			    std::memcpy(&value, bytes.data() + offset, WordBytes);
+			    if (value != 0u) {
+				    continue;
+			    }
+			    const NeoGuestBufferRange tag {range.address + offset, WordBytes};
+			    const auto args_offset = (tag.address - counts.address) / WordBytes * ArgsBytes;
+			    const NeoGuestBufferRange args {atomics.address + args_offset, ArgsBytes};
+			    if (!aliases_release(tag) && !aliases_release(args) &&
+			        std::memcmp(atomics_before.data() + args_offset, Empty.data(), ArgsBytes) == 0 &&
+			        staging.VisitCommittedWrites(args, 0u, [](auto, auto, auto, auto) {})) {
+				    g_world_visibility_compact_empty.push_back({args.address, tag.address, arena});
+			    }
+		    }
+	    });
+	if (!complete) {
+		g_world_visibility_compact_empty.clear();
+	}
+}
+#endif
 
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
 void RememberVisibilityCompactEntries(const NeoVisibility::Staging& staging,
@@ -19202,7 +21993,10 @@ void RememberVisibilityFoldedCompactEntries(const NeoVisibility::Staging& stagin
 	constexpr uint64_t FoldHash = 0x368fb5e940c95104ull;
 	constexpr uint64_t WordBytes = sizeof(uint32_t);
 	constexpr uint64_t ArgumentBytes = sizeof(Pm4::DrawIndirectCommand);
-	if (dispatches.size() < 3u || !SameVisibilityRange(g_world_visibility_arena, arena)) {
+	if (dispatches.size() < 3u || !VisibilityContains(arena, counts) ||
+	    !VisibilityContains(arena, outputs.atomics) ||
+	    counts.bytes % WordBytes != 0u || outputs.atomics.bytes % ArgumentBytes != 0u ||
+	    counts.bytes / WordBytes != outputs.atomics.bytes / ArgumentBytes) {
 		return;
 	}
 	const auto fold = static_cast<uint32_t>(dispatches.size() - 1u);
@@ -19226,31 +22020,64 @@ void RememberVisibilityFoldedCompactEntries(const NeoVisibility::Staging& stagin
 		return VisibilityRangesOverlap(range, {release32.barrier.address, release32.barrier.size}) ||
 		       VisibilityRangesOverlap(range, {release64.barrier.address, release64.barrier.size});
 	};
-	for (const auto& published: g_world_visibility_tags) {
-		const auto block = published.value & 0x7fffu;
-		if (published.value >> 15u != 1u || block == 0x7fffu) {
-			continue;
-		}
-		const NeoGuestBufferRange args {published.args_address, ArgumentBytes};
-		const NeoGuestBufferRange tag {published.address, WordBytes};
-		const NeoGuestBufferRange entries {
-		    outputs.compact.address + uint64_t {block} * VisibilityCompactBlockWords * WordBytes, WordBytes};
-		if (!VisibilityContains(outputs.atomics, args) || !VisibilityContains(counts, tag) ||
-		    !VisibilityContains(outputs.compact, entries) || aliases_release(args) || aliases_release(tag) ||
-		    aliases_release(entries)) {
-			continue;
-		}
-		const auto row_offset = args.address - outputs.atomics.address;
-		const NeoGuestBufferRange tail {args.address + WordBytes, args.bytes - WordBytes};
-		if (row_offset % ArgumentBytes != 0u || tag.address - counts.address != row_offset / ArgumentBytes * WordBytes ||
-		    !staging.VisitCommittedWrites(tail, 0u, [](auto, auto, auto, auto) {}) ||
-		    published_word(tag, VisibilityRole::Counts, fold) != published.value ||
-		    published_word({args.address, WordBytes}, VisibilityRole::Arena, fold) != 1u) {
-			continue;
-		}
-		if (const auto word = published_word(entries, VisibilityRole::Compact, writer)) {
-			g_world_visibility_folded_compact.push_back({published, arena, outputs.compact, entries, *word});
-		}
+	// Fold can publish its own tag and argument row without the 70F0 completion dispatch.
+	const bool complete_counts = staging.VisitCommittedWrites(counts, 4096u,
+	    [&](NeoGuestBufferRange tag, VisibilityRole role, uint32_t phase, std::span<const uint8_t> bytes) {
+		    if (role != VisibilityRole::Counts || phase != fold || bytes.size() != WordBytes ||
+		        (tag.address - counts.address) % WordBytes != 0u) {
+			    return;
+		    }
+		    uint32_t value;
+		    std::memcpy(&value, bytes.data(), sizeof(value));
+		    const auto block = value & 0x7fffu;
+		    const auto members = value >> 15u;
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_93F3)
+		    const bool folded_eight = members == VisibilityFold8Words;
+#else
+		    constexpr bool folded_eight = false;
+#endif
+		    if ((members > 1u && members != VisibilityFold3Words && !folded_eight) || block == 0x7fffu) {
+			    return;
+		    }
+		    const uint32_t vertices = folded_eight ? 2u : uint32_t {members != 0u};
+		    const auto row = (tag.address - counts.address) / WordBytes;
+		    const NeoGuestBufferRange args {outputs.atomics.address + row * ArgumentBytes, ArgumentBytes};
+		    const NeoGuestBufferRange tail {args.address + WordBytes, args.bytes - WordBytes};
+		    if (aliases_release(args) || aliases_release(tag) ||
+		        !staging.VisitCommittedWrites(tail, 0u, [](auto, auto, auto, auto) {}) ||
+		        published_word({args.address, WordBytes}, VisibilityRole::Arena, fold) != vertices) {
+			    return;
+		    }
+		    const PublishedVisibilityTag published {tag.address, args.address, value};
+		    if (members == 0u) {
+			    g_world_visibility_folded_compact.push_back(
+			        {published, arena, outputs.compact, {}, vertices, {}, g_world_visibility_compact_generation});
+			    return;
+		    }
+		    const NeoGuestBufferRange entries {
+		        outputs.compact.address + uint64_t {block} * VisibilityCompactBlockWords * WordBytes,
+		        members * WordBytes};
+		    if (!VisibilityContains(outputs.compact, entries) || aliases_release(entries)) {
+			    return;
+		    }
+		    std::array<uint32_t, VisibilityFoldStorageWords> words {};
+		    bool exact = false;
+		    const bool complete = staging.VisitCommittedWrites(entries, 1u,
+		        [&](NeoGuestBufferRange part, VisibilityRole entry_role, uint32_t ordinal, std::span<const uint8_t> data) {
+			        exact = entry_role == VisibilityRole::Compact && ordinal == writer &&
+			                part.address == entries.address && data.size() == entries.bytes;
+			        if (exact) {
+				        std::memcpy(words.data(), data.data(), data.size());
+			        }
+		        });
+		    if (complete && exact) {
+			    g_world_visibility_folded_compact.push_back(
+			        {published, arena, outputs.compact, entries, vertices, words,
+			         g_world_visibility_compact_generation});
+		    }
+	    });
+	if (!complete_counts) {
+		g_world_visibility_folded_compact.clear();
 	}
 }
 #endif
@@ -19343,16 +22170,17 @@ public:
 			Reject(error);
 		}
 		const NeoQueue::Callbacks callbacks {
-		    .user = &m_live,
+		    .user = this,
 		    .barrier = [](void*, const NeoQueue::Barrier&) { return true; },
-#if defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
 		    .dispatch = [](void* user, const NeoQueue::DirectCompute& dispatch) {
-			    return static_cast<LiveGraphicsSubmission*>(user)->Dispatch(dispatch);
+			    return static_cast<LiveAceSubmission*>(user)->Dispatch(dispatch);
 		    },
-#endif
 		    .read_word = LibKernel::Memory::TryLoadGuestMemoryWord,
 		    .store_word = LibKernel::Memory::TryStoreGuestMemory,
 		    .read_reference_clock = Sync::ReadReferenceClock,
+		    .write_data = [](void*, const NeoQueue::WriteData& write) {
+			    return LibKernel::Memory::TryCopyToGuestMemory(write.destination, write.words.data(), write.Bytes());
+		    },
 		};
 		const auto progress = NeoQueue::RunGraphics(*m_result->plan, m_cursor, callbacks);
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && \
@@ -19367,6 +22195,690 @@ public:
 	}
 
 private:
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS)
+	struct PreparedBvhBounds {
+		GuestShaderProgram program;
+		uint64_t output;
+		std::array<NeoQueue::SnapshotRange, 3> code_ranges;
+	};
+
+	static std::optional<PreparedBvhBounds> PrepareBvhBounds(const NeoQueue::DirectCompute& dispatch) {
+		constexpr size_t ShaderWords = 152u;
+		constexpr std::array<std::optional<uint32_t>, 3> Threads {64u, 1u, 1u};
+		const auto& user = dispatch.user_sgprs;
+		const auto triangles = user[14].value_or(0u);
+		if (!dispatch.program_guest_va || dispatch.rsrc1 != 0x402c0287u || dispatch.rsrc2 != 0x809eu ||
+		    dispatch.rsrc3 != 0u || dispatch.launch.initiator != 0x41u || dispatch.thread_registers != Threads ||
+		    triangles == 0u || triangles > LiveGraphicsSubmission::MaxAceBvhTriangles ||
+		    dispatch.launch.counts != std::array {(triangles + 63u) / 64u, 1u, 1u} ||
+		    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; }) ||
+		    std::ranges::any_of(std::span(user).first<15>(), [](auto value) { return !value; }) ||
+		    (*user[1] >> 16u) != 24u || user[2] != 1u || user[3] != 0x5204u || user[13] != 64u ||
+		    *user[5] > 0xffffu || *user[9] > 0xffffu) {
+			return std::nullopt;
+		}
+		const auto output = NeoPm4::DecodeAddress(*user[0], *user[1] & 0xffffu);
+		const auto triangle_code = NeoPm4::DecodeAddress(*user[4], *user[5]);
+		const auto position_code = NeoPm4::DecodeAddress(*user[8], *user[9]);
+		if (!output || (output & 7u) != 0u || !triangle_code || !position_code ||
+		    ((triangle_code | position_code) & 0xffu) != 0u) {
+			return std::nullopt;
+		}
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, ShaderWords);
+		if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+		    program->words.size() != ShaderWords || program->hash != 0xb87fee08df1e7705ull) {
+			return std::nullopt;
+		}
+		const std::array ranges {
+		    NeoQueue::SnapshotRange {*dispatch.program_guest_va, ShaderWords * sizeof(uint32_t)},
+		    NeoQueue::SnapshotRange {triangle_code, 0x154u},
+		    NeoQueue::SnapshotRange {position_code, 0xd8u},
+		};
+		return PreparedBvhBounds {std::move(*program), output, ranges};
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+	struct PreparedBvhMorton {
+		GuestShaderProgram program;
+		uint64_t work;
+		std::array<NeoQueue::SnapshotRange, 3> code_ranges;
+		NeoGuestBufferRange output {};
+	};
+
+	static std::optional<PreparedBvhMorton> PrepareBvhMorton(const NeoQueue::DirectCompute& dispatch) {
+		constexpr size_t ShaderWords = 280u;
+		constexpr std::array<std::optional<uint32_t>, 3> Threads {64u, 1u, 1u};
+		const auto& user = dispatch.user_sgprs;
+		const auto triangles = user[13].value_or(0u);
+		if (!dispatch.program_guest_va || dispatch.rsrc1 != 0x402c0288u || dispatch.rsrc2 != 0x9cu ||
+		    dispatch.rsrc3 != 0u || dispatch.launch.initiator != 0x41u || dispatch.thread_registers != Threads ||
+		    triangles == 0u || triangles > LiveGraphicsSubmission::MaxAceBvhTriangles ||
+		    dispatch.launch.counts != std::array {(triangles + 63u) / 64u, 1u, 1u} ||
+		    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; }) ||
+		    std::ranges::any_of(std::span(user).first<14>(), [](auto value) { return !value; }) ||
+		    user[10] != 64u || *user[1] > 0xffffu || *user[5] > 0xffffu || *user[9] > 0xffffu) {
+			return std::nullopt;
+		}
+		const auto work = NeoPm4::DecodeAddress(*user[8], *user[9]);
+		const auto triangle_code = NeoPm4::DecodeAddress(*user[0], *user[1]);
+		const auto position_code = NeoPm4::DecodeAddress(*user[4], *user[5]);
+		if (!work || (work & 7u) != 0u || !triangle_code || !position_code ||
+		    ((triangle_code | position_code) & 0xffu) != 0u) {
+			return std::nullopt;
+		}
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, ShaderWords);
+		if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+		    program->words.size() != ShaderWords || program->hash != 0xd53e1aa139f3cbe3ull) {
+			return std::nullopt;
+		}
+		const std::array ranges {
+		    NeoQueue::SnapshotRange {*dispatch.program_guest_va, ShaderWords * sizeof(uint32_t)},
+		    NeoQueue::SnapshotRange {triangle_code, 0x154u},
+		    NeoQueue::SnapshotRange {position_code, 0xd8u},
+		};
+		return PreparedBvhMorton {std::move(*program), work, ranges};
+	}
+
+	static bool HasAceBvhFence(std::span<const NeoQueue::OrderedOperation> prefix, uint32_t actions) {
+		if (prefix.size() < 2u) {
+			return false;
+		}
+		const auto fence = prefix.last<2>();
+		const auto* event = std::get_if<NeoQueue::Barrier>(&fence[0].value);
+		const auto* acquire = std::get_if<NeoQueue::Barrier>(&fence[1].value);
+		return event && fence[0].location.header == 0xc0004600u && event->kind == NeoQueue::BarrierKind::Event &&
+		       event->control == 0x407u && event->actions == 0u && event->address == 0u && event->size == 0u &&
+		       acquire && fence[1].location.header == 0xc0065800u && acquire->kind == NeoQueue::BarrierKind::AcquireMemory &&
+		       acquire->control == 0u && acquire->actions == actions && acquire->address == 0u && acquire->size == 0u;
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+	struct PreparedBvhSort {
+		GuestShaderProgram program;
+		NeoGuestBufferRange table;
+		unsigned pass;
+	};
+
+	static std::optional<PreparedBvhSort> PrepareBvhSort(const NeoQueue::DirectCompute& dispatch) {
+		constexpr size_t ShaderWords = 204u;
+		if (!dispatch.program_guest_va || dispatch.launch.initiator != 0x41u || dispatch.rsrc1 != 0x402c0084u ||
+		    dispatch.rsrc2 != 0x0002008eu ||
+		    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; }) ||
+		    std::ranges::any_of(std::span(dispatch.user_sgprs).first<7>(), [](auto value) { return !value; })) {
+			return std::nullopt;
+		}
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, ShaderWords);
+		if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+		    program->words.size() != ShaderWords || program->hash != 0x01c4bc236c1d3b99ull) {
+			return std::nullopt;
+		}
+		const auto request = LiveGraphicsSubmission::MakeBvhDispatchRequest(dispatch);
+		NeoGuestBufferRange table {};
+		NeoError error {};
+		if (neo_renderer_validate_guest_bvh_sort(&request, program->words.data(), program->words.size(),
+		                                        &table, error.data(), error.size()) != NEO_RENDERER_OK) {
+			return std::nullopt;
+		}
+		const auto run = request.user_data[3];
+		const auto shift = request.user_data[6];
+		const unsigned pass = run == 1u ? 0u : 2u * (std::countr_zero(run) - 7u) + (shift == 0u ? 2u : 1u);
+		return PreparedBvhSort {std::move(*program), table, pass};
+	}
+
+	static bool HasBvhSortBand(std::span<const NeoQueue::OrderedOperation> prefix,
+	                           const NeoQueue::OrderedOperation* preceding_sort, unsigned previous, unsigned pass) {
+		if (!preceding_sort) {
+			return pass == 0u && HasAceBvhFence(prefix, 0x300u);
+		}
+		if (pass == previous) {
+			return preceding_sort == &prefix.back();
+		}
+		return pass == previous + 1u && prefix.size() >= 3u &&
+		       preceding_sort == &prefix[prefix.size() - 3u] && HasAceBvhFence(prefix, 0x300u);
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY)
+	struct PreparedBvhTopology {
+		GuestShaderProgram program;
+		uint64_t work_address;
+		std::optional<LiveGraphicsSubmission::AceBvhTopologyBinding> binding {};
+	};
+
+	static std::optional<PreparedBvhTopology> PrepareBvhTopology(const NeoQueue::DirectCompute& dispatch) {
+		constexpr size_t ShaderWords = 508u;
+		constexpr std::array<std::optional<uint32_t>, 3> Threads {64u, 1u, 1u};
+		if (!dispatch.program_guest_va || dispatch.launch.initiator != 0x61u ||
+		    dispatch.rsrc1 != 0x402c0084u || dispatch.rsrc2 != 0x96u || dispatch.rsrc3 != 0u ||
+		    dispatch.thread_registers != Threads ||
+		    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; }) ||
+		    std::ranges::any_of(std::span(dispatch.user_sgprs).first<11>(), [](auto value) { return !value; }) ||
+		    *dispatch.user_sgprs[1] > 0xffffu) {
+			return std::nullopt;
+		}
+		const auto work = NeoPm4::DecodeAddress(*dispatch.user_sgprs[0], *dispatch.user_sgprs[1]);
+		if (!work || (work & 7u) != 0u) {
+			return std::nullopt;
+		}
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, ShaderWords);
+		if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+		    program->words.size() != ShaderWords || program->hash != 0xf961da553770ac00ull) {
+			return std::nullopt;
+		}
+		return PreparedBvhTopology {std::move(*program), work};
+	}
+
+	static bool HasBvhTopologyFence(std::span<const NeoQueue::OrderedOperation> prefix,
+	                                const NeoQueue::OrderedOperation* preceding_sort,
+	                                const NeoQueue::OrderedOperation* preceding_topology) {
+		if (preceding_topology) {
+			return preceding_topology == &prefix.back();
+		}
+		return prefix.size() >= 3u && preceding_sort == &prefix[prefix.size() - 3u] &&
+		       HasAceBvhFence(prefix, 0x300u);
+	}
+#endif
+
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_CLEAR)
+	struct PreparedBvhHistogramClear {
+		GuestShaderProgram program;
+		NeoGuestBufferRange output;
+		const NeoQueue::WriteData* upload = nullptr;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM)
+		std::optional<size_t> write_index {};
+#endif
+	};
+
+	static std::optional<PreparedBvhHistogramClear> PrepareBvhHistogramClear(const NeoQueue::DirectCompute& dispatch) {
+		constexpr size_t ShaderWords = 48u;
+		if (!dispatch.program_guest_va || dispatch.launch.initiator != 0x61u ||
+		    dispatch.launch.counts != std::array {2048u, 1u, 1u} ||
+		    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; }) ||
+		    std::ranges::any_of(std::span(dispatch.user_sgprs).first<9>(), [](auto value) { return !value; })) {
+			return std::nullopt;
+		}
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, ShaderWords);
+		if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+		    program->words.size() != ShaderWords || program->hash != 0x4e11eb71ba9bf478ull) {
+			return std::nullopt;
+		}
+		const auto request = LiveGraphicsSubmission::MakeBvhDispatchRequest(dispatch);
+		NeoGuestBufferRange output {};
+		NeoError error {};
+		if (neo_renderer_validate_guest_bvh_histogram_clear(&request, program->words.data(), program->words.size(),
+		                                                  &output, error.data(), error.size()) != NEO_RENDERER_OK ||
+		    output.bytes != LiveGraphicsSubmission::AceBvhHistogramBytes) {
+			return std::nullopt;
+		}
+		return PreparedBvhHistogramClear {std::move(*program), output};
+	}
+
+	const NeoQueue::WriteData* FindBvhHistogramJob(std::span<const NeoQueue::OrderedOperation> prefix,
+	                                              const NeoQueue::DirectCompute& dispatch,
+	                                              NeoGuestBufferRange output) const {
+		constexpr size_t JobWords = LiveGraphicsSubmission::AceBvhHistogramJobWords;
+		constexpr size_t JobBytes = JobWords * sizeof(uint32_t);
+		if (prefix.size() < 2u || prefix.back().location.header != 0xc00c3700u) {
+			return nullptr;
+		}
+		const auto* upload = std::get_if<NeoQueue::WriteData>(&prefix.back().value);
+		if (!upload || upload->control != 0x00100200u || upload->words.size() != JobWords ||
+		    output.address < JobBytes || upload->destination != output.address - JobBytes ||
+		    !std::ranges::equal(std::span(upload->words).first<4>(), std::span(dispatch.user_sgprs).first<4>())) {
+			return nullptr;
+		}
+		const auto* preceding_clear = std::get_if<NeoQueue::DirectCompute>(&prefix[prefix.size() - 2u].value);
+		if (m_bvh_histogram_clear.contains(preceding_clear)) {
+			return upload;
+		}
+		if (prefix.size() < 4u || !HasAceBvhFence(prefix.first(prefix.size() - 1u), 0x300u)) {
+			return nullptr;
+		}
+		const auto* morton = std::get_if<NeoQueue::DirectCompute>(&prefix[prefix.size() - 4u].value);
+		return m_bvh_morton.contains(morton) ? upload : nullptr;
+	}
+
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM)
+	struct PreparedBvhHistogram {
+		GuestShaderProgram program;
+		NeoGuestBvhHistogramViews views;
+		const PreparedBvhHistogramClear* clear = nullptr;
+		size_t histogram_write = 0u;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN)
+		uint32_t groups = 0u;
+		bool has_scan = false;
+		std::vector<uint8_t> retired_histogram {};
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+		bool has_radix = false;
+		std::vector<uint8_t> retired_morton {};
+#endif
+#endif
+	};
+
+	static std::optional<PreparedBvhHistogram> PrepareBvhHistogram(const NeoQueue::DirectCompute& dispatch) {
+		constexpr size_t ShaderWords = 120u;
+		constexpr std::array<std::optional<uint32_t>, 3> Threads {256u, 1u, 1u};
+		if (!dispatch.program_guest_va || dispatch.launch.initiator != 0x41u ||
+		    dispatch.rsrc1 != 0x402c0081u || dispatch.rsrc2 != 0x00080092u || dispatch.rsrc3 != 0u ||
+		    dispatch.thread_registers != Threads ||
+		    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; }) ||
+		    std::ranges::any_of(std::span(dispatch.user_sgprs).first<9>(), [](auto value) { return !value; })) {
+			return std::nullopt;
+		}
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, ShaderWords);
+		if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+		    program->words.size() != ShaderWords || program->hash != 0xfc30ddbd7bd34b36ull) {
+			return std::nullopt;
+		}
+		const auto request = LiveGraphicsSubmission::MakeBvhDispatchRequest(dispatch);
+		NeoGuestBvhHistogramViews views {};
+		NeoError error {};
+		if (neo_renderer_validate_guest_bvh_histogram(&request, program->words.data(), program->words.size(),
+		                                            &views, error.data(), error.size()) != NEO_RENDERER_OK) {
+			return std::nullopt;
+		}
+		PreparedBvhHistogram result {std::move(*program), views};
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN)
+		result.groups = dispatch.launch.counts[0];
+#endif
+		return result;
+	}
+
+	static bool HasBvhHistogramDescriptors(const PreparedBvhHistogramClear& clear,
+	                                       const NeoGuestBvhHistogramViews& views) {
+		const auto& [histogram, scratch, counters] = views.outputs;
+		if (!clear.upload || clear.upload->destination != views.descriptor_block.address ||
+		    clear.upload->Bytes() != views.descriptor_block.bytes ||
+		    clear.output.address != histogram.address || clear.output.bytes != histogram.bytes) {
+			return false;
+		}
+		const std::array tail {
+		    static_cast<uint32_t>(counters.address), static_cast<uint32_t>(counters.address >> 32u) | (4u << 16u),
+		    8u, 0x5204u, static_cast<uint32_t>(scratch.address), static_cast<uint32_t>(scratch.address >> 32u),
+		};
+		return std::ranges::equal(std::span(clear.upload->words).last<tail.size()>(), tail);
+	}
+
+	bool MatchBvhHistogramBatch(std::span<const NeoQueue::OrderedOperation> operations, size_t first) {
+		constexpr size_t MaxJobs = 5u;
+		if (!HasAceBvhFence(operations.first(first), 0x380u)) {
+			return false;
+		}
+		const auto ib = operations[first].location.buffer_guest_va;
+		if (operations[first - 2u].location.buffer_guest_va != ib ||
+		    operations[first - 1u].location.buffer_guest_va != ib) {
+			return false;
+		}
+		const auto clear_end = first - 2u;
+		auto clear_start = clear_end;
+		while (clear_start >= 2u) {
+			const auto& operation = operations[clear_start - 1u];
+			const auto* direct = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+			const auto clear = m_bvh_histogram_clear.find(direct);
+			if (clear == m_bvh_histogram_clear.end()) {
+				break;
+			}
+			const auto& upload = operations[clear_start - 2u];
+			if (clear->second.upload != std::get_if<NeoQueue::WriteData>(&upload.value) ||
+			    !clear->second.upload || operation.location.buffer_guest_va != ib || upload.location.buffer_guest_va != ib ||
+			    (clear_end - clear_start) / 2u == MaxJobs) {
+				return false;
+			}
+			clear_start -= 2u;
+		}
+		const auto count = (clear_end - clear_start) / 2u;
+		if (count == 0u || count > operations.size() - first) {
+			return false;
+		}
+		std::array<uint64_t, MaxJobs> sources {};
+		for (size_t i = 0; i < count; ++i) {
+			const auto& operation = operations[first + i];
+			const auto* direct = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+			const auto job = m_bvh_histogram.find(direct);
+			const auto* clear = std::get_if<NeoQueue::DirectCompute>(&operations[clear_start + 2u * i + 1u].value);
+			const auto& owner = m_bvh_histogram_clear.at(clear);
+			if (job == m_bvh_histogram.end() || operation.location.buffer_guest_va != ib ||
+			    !HasBvhHistogramDescriptors(owner, job->second.views)) {
+				return false;
+			}
+			const auto previous = std::span(sources).first(i);
+			const auto source = job->second.views.morton_records.address;
+			if (std::ranges::find(previous, source) != previous.end()) {
+				return false;
+			}
+			sources[i] = source;
+			job->second.clear = &owner;
+		}
+		if (first + count < operations.size() && m_bvh_histogram.contains(
+		        std::get_if<NeoQueue::DirectCompute>(&operations[first + count].value))) {
+			return false;
+		}
+		return true;
+	}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN)
+	struct PreparedBvhHistogramScan {
+		GuestShaderProgram program;
+		NeoGuestBvhHistogramScanViews views;
+		PreparedBvhHistogram* producer = nullptr;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+		size_t scan_write = 0u;
+		std::optional<LiveGraphicsSubmission::AceBvhRadixState> radix {};
+#endif
+	};
+
+	static std::optional<PreparedBvhHistogramScan> PrepareBvhHistogramScan(const NeoQueue::DirectCompute& dispatch) {
+		constexpr size_t ShaderWords = 108u;
+		constexpr std::array<std::optional<uint32_t>, 3> Threads {256u, 1u, 1u};
+		if (!dispatch.program_guest_va || dispatch.launch.initiator != 0x41u ||
+		    dispatch.launch.counts != std::array {8u, 1u, 1u} ||
+		    dispatch.rsrc1 != 0x402c0042u || dispatch.rsrc2 != 0x00008084u || dispatch.rsrc3 != 0u ||
+		    dispatch.thread_registers != Threads ||
+		    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; }) ||
+		    !dispatch.user_sgprs[0] || !dispatch.user_sgprs[1]) {
+			return std::nullopt;
+		}
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, ShaderWords);
+		if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+		    program->words.size() != ShaderWords || program->hash != 0xb696f772790d801cull) {
+			return std::nullopt;
+		}
+		const auto request = LiveGraphicsSubmission::MakeBvhDispatchRequest(dispatch);
+		NeoGuestBvhHistogramScanViews views {};
+		NeoError error {};
+		if (neo_renderer_validate_guest_bvh_histogram_scan(&request, program->words.data(), program->words.size(),
+		                                                  &views, error.data(), error.size()) != NEO_RENDERER_OK) {
+			return std::nullopt;
+		}
+		return PreparedBvhHistogramScan {std::move(*program), views};
+	}
+
+	bool MatchBvhHistogramScanBatch(std::span<const NeoQueue::OrderedOperation> operations, size_t first) {
+		constexpr size_t MaxJobs = 5u;
+		if (!HasAceBvhFence(operations.first(first), 0x300u)) {
+			return false;
+		}
+		const auto ib = operations[first].location.buffer_guest_va;
+		if (operations[first - 2u].location.buffer_guest_va != ib ||
+		    operations[first - 1u].location.buffer_guest_va != ib) {
+			return false;
+		}
+		const auto producer_end = first - 2u;
+		auto producer_start = producer_end;
+		while (producer_start > 0u) {
+			const auto& operation = operations[producer_start - 1u];
+			const auto* direct = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+			const auto found = m_bvh_histogram.find(direct);
+			if (found == m_bvh_histogram.end()) {
+				break;
+			}
+			if (operation.location.buffer_guest_va != ib || !found->second.clear ||
+			    producer_end - producer_start == MaxJobs) {
+				return false;
+			}
+			--producer_start;
+		}
+		const auto count = producer_end - producer_start;
+		if (count == 0u || count > operations.size() - first ||
+		    (first + count < operations.size() && m_bvh_histogram_scan.contains(
+		        std::get_if<NeoQueue::DirectCompute>(&operations[first + count].value)))) {
+			return false;
+		}
+		std::array<PreparedBvhHistogram*, MaxJobs> producers {};
+		std::array<PreparedBvhHistogramScan*, MaxJobs> scans {};
+		const auto same_range = [](NeoGuestBufferRange lhs, NeoGuestBufferRange rhs) {
+			return lhs.address == rhs.address && lhs.bytes == rhs.bytes;
+		};
+		for (size_t i = 0u; i < count; ++i) {
+			const auto& operation = operations[first + i];
+			const auto* direct = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+			const auto found = m_bvh_histogram_scan.find(direct);
+			const auto* producer_direct = std::get_if<NeoQueue::DirectCompute>(&operations[producer_start + i].value);
+			auto& producer = m_bvh_histogram.at(producer_direct);
+			if (found == m_bvh_histogram_scan.end() || operation.location.buffer_guest_va != ib ||
+			    producer.has_scan || !same_range(found->second.views.descriptor_block, producer.views.descriptor_block) ||
+			    !same_range(found->second.views.histogram, producer.views.outputs[0]) ||
+			    std::ranges::any_of(std::span(producers).first(i), [&](const auto* previous) {
+				    const auto& bins = found->second.views.histogram;
+				    const auto& earlier = previous->views.outputs[0];
+				    return bins.address < earlier.address + earlier.bytes && earlier.address < bins.address + bins.bytes;
+			    })) {
+				return false;
+			}
+			producers[i] = &producer;
+			scans[i] = &found->second;
+		}
+		for (size_t i = 0u; i < count; ++i) {
+			producers[i]->has_scan = true;
+			scans[i]->producer = producers[i];
+		}
+		return true;
+	}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+	struct PreparedBvhRadix {
+		GuestShaderProgram program;
+		NeoGuestBvhRadixViews views;
+		PreparedBvhHistogramScan* scan = nullptr;
+		const PreparedBvhRadix* previous = nullptr;
+		std::optional<size_t> output_write {};
+	};
+
+	static std::optional<PreparedBvhRadix> PrepareBvhRadix(const NeoQueue::DirectCompute& dispatch) {
+		constexpr size_t ShaderWords = 296u;
+		constexpr std::array<std::optional<uint32_t>, 3> Threads {256u, 1u, 1u};
+		if (!dispatch.program_guest_va || dispatch.launch.initiator != 0x41u ||
+		    dispatch.rsrc1 != 0x402c0084u || dispatch.rsrc2 != 0x00030012u || dispatch.rsrc3 != 0u ||
+		    dispatch.thread_registers != Threads ||
+		    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; }) ||
+		    std::ranges::any_of(std::span(dispatch.user_sgprs).first<9>(), [](auto value) { return !value; })) {
+			return std::nullopt;
+		}
+		auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, ShaderWords);
+		if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+		    program->words.size() != ShaderWords || program->hash != 0x9164506dca2ef9cdull) {
+			return std::nullopt;
+		}
+		const auto request = LiveGraphicsSubmission::MakeBvhDispatchRequest(dispatch);
+		NeoGuestBvhRadixViews views {};
+		NeoError error {};
+		if (neo_renderer_inspect_guest_bvh_radix_pass(&request, program->words.data(), program->words.size(),
+		                                             &views, error.data(), error.size()) != NEO_RENDERER_OK) {
+			return std::nullopt;
+		}
+		return PreparedBvhRadix {std::move(*program), views};
+	}
+
+	bool MatchBvhRadixPasses(std::span<const NeoQueue::OrderedOperation> operations, size_t first) {
+		constexpr size_t MaxJobs = 5u;
+		constexpr size_t Digits = LiveGraphicsSubmission::AceBvhRadixDigits;
+		constexpr size_t RowBytes = LiveGraphicsSubmission::AceBvhRadixRowBytes;
+		const auto ib = operations[first].location.buffer_guest_va;
+		const auto ordered = [&](size_t end) {
+			return HasAceBvhFence(operations.first(end), 0x300u) &&
+			       operations[end - 2u].location.buffer_guest_va == ib &&
+			       operations[end - 1u].location.buffer_guest_va == ib;
+		};
+		if (!ordered(first)) {
+			return false;
+		}
+		const auto consumer = [&](size_t index) { return std::get_if<NeoQueue::DirectCompute>(&operations[index].value); };
+		const auto scan_end = first - 2u;
+		auto scan_start = scan_end;
+		while (scan_start != 0u) {
+			const auto found = m_bvh_histogram_scan.find(consumer(scan_start - 1u));
+			if (found == m_bvh_histogram_scan.end()) {
+				break;
+			}
+			if (operations[scan_start - 1u].location.buffer_guest_va != ib ||
+			    !found->second.producer || found->second.radix || scan_end - scan_start == MaxJobs) {
+				return false;
+			}
+			--scan_start;
+		}
+		const auto count = scan_end - scan_start;
+		if (!count || (count + 2u) * Digits > operations.size() - first) {
+			return false;
+		}
+
+		std::array<PreparedBvhHistogramScan*, MaxJobs> scans {};
+		std::array<std::array<PreparedBvhRadix*, MaxJobs>, Digits> passes {};
+		const auto same = LiveGraphicsSubmission::SameRadixRange;
+		for (size_t i = 0u; i < count; ++i) {
+			scans[i] = &m_bvh_histogram_scan.at(consumer(scan_start + i));
+		}
+		auto cursor = first;
+		for (uint32_t digit = 0u; digit < Digits; ++digit) {
+			for (size_t j = 0u; j < count; ++j) {
+				const auto index = cursor + j;
+				const auto found = m_bvh_radix.find(consumer(index));
+				if (found == m_bvh_radix.end() || found->second.scan || operations[index].location.buffer_guest_va != ib) {
+					return false;
+				}
+				auto& pass = found->second;
+				const auto& views = pass.views;
+				const auto& scan = *scans[j];
+				const auto& fc30 = scan.producer->views;
+				if (views.digit != digit || !same(views.descriptor_block, scan.views.descriptor_block) ||
+				    !same(views.scratch, fc30.outputs[1]) ||
+				    !same(views.prefix_row, {scan.views.histogram.address + digit * RowBytes, RowBytes}) ||
+				    !same(views.counter, {fc30.outputs[2].address + digit * sizeof(uint32_t), sizeof(uint32_t)})) {
+					return false;
+				}
+				const auto* previous = digit ? passes[digit - 1u][j] : nullptr;
+				if (previous ? (!same(views.source, previous->views.destination) ||
+				                 !same(views.destination, previous->views.source))
+				             : !same(views.source, fc30.morton_records)) {
+					return false;
+				}
+				passes[digit][j] = &pass;
+			}
+			cursor += count + 2u;
+			if (!ordered(cursor)) {
+				return false;
+			}
+		}
+		if (cursor < operations.size() && m_bvh_radix.contains(consumer(cursor))) {
+			return false;
+		}
+		for (size_t i = 0u; i < count; ++i) {
+			scans[i]->radix.emplace();
+			scans[i]->producer->has_radix = true;
+			for (size_t digit = 0u; digit < Digits; ++digit) {
+				passes[digit][i]->scan = scans[i];
+				passes[digit][i]->previous = digit ? passes[digit - 1u][i] : nullptr;
+			}
+		}
+		return true;
+	}
+#endif
+#endif
+
+#endif
+#endif
+
+#endif
+#endif
+
+	static bool IsAuthenticatedEmptyDispatch(const NeoQueue::DirectCompute& dispatch) {
+		constexpr std::array EmptyProgram {0xbf810000u, 0u, 0u, 0u};
+		constexpr std::array<std::optional<uint32_t>, 3> Threads {1u, 1u, 1u};
+		if (!dispatch.program_guest_va || dispatch.launch.initiator != 0x41u ||
+		    dispatch.launch.counts != std::array {1u, 1u, 1u} || dispatch.rsrc1 != 0x402c0040u ||
+		    dispatch.rsrc2 != 0x10u || dispatch.rsrc3 != 0u || dispatch.thread_registers != Threads ||
+		    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; }) ||
+		    std::ranges::any_of(std::span(dispatch.user_sgprs).first<8>(), [](auto value) { return !value; })) {
+			return false;
+		}
+		const auto program = ShaderCopyGuestProgram(*dispatch.program_guest_va, EmptyProgram.size());
+		return program && program->type == Prospero::ShaderBinaryType::kCs &&
+		       program->scratch_size_dwords == 0u && program->hash == 0x92aa3241e64cd3c4ull &&
+		       std::ranges::equal(program->words, EmptyProgram);
+	}
+
+	bool Dispatch(const NeoQueue::DirectCompute& dispatch) {
+		if (m_empty_dispatches.contains(&dispatch)) {
+			// The original program terminates before accessing any resources.
+			return IsAuthenticatedEmptyDispatch(dispatch);
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS)
+		if (const auto found = m_bvh_bounds.find(&dispatch); found != m_bvh_bounds.end()) {
+			return m_live.DispatchAceBvhBounds(dispatch, found->second.program, found->second.output);
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+		if (const auto found = m_bvh_morton.find(&dispatch); found != m_bvh_morton.end()) {
+			return m_live.DispatchAceBvhMorton(dispatch, found->second.program, found->second.output);
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+		if (const auto found = m_bvh_sort.find(&dispatch); found != m_bvh_sort.end()) {
+			return m_live.DispatchAceBvhSort(dispatch, found->second.program, found->second.table);
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY)
+		if (const auto found = m_bvh_topology.find(&dispatch); found != m_bvh_topology.end()) {
+			const auto& topology = found->second;
+			return topology.binding && m_live.DispatchAceBvhTopology(dispatch, topology.program, *topology.binding);
+		}
+#endif
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_CLEAR)
+		if (const auto found = m_bvh_histogram_clear.find(&dispatch); found != m_bvh_histogram_clear.end()) {
+			const auto& clear = found->second;
+			return m_live.DispatchAceBvhHistogramClear(dispatch, clear.program, *clear.upload, clear.output);
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM)
+		if (const auto found = m_bvh_histogram.find(&dispatch); found != m_bvh_histogram.end()) {
+			auto& job = found->second;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN)
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+			if (job.has_radix) {
+				return m_live.DispatchAceBvhHistogram(dispatch, job.program, job.views, *job.clear->upload,
+				                                      &job.retired_histogram, &job.retired_morton);
+			}
+#endif
+			return m_live.DispatchAceBvhHistogram(dispatch, job.program, job.views, *job.clear->upload,
+			                                     job.has_scan ? &job.retired_histogram : nullptr);
+#else
+			return m_live.DispatchAceBvhHistogram(dispatch, job.program, job.views, *job.clear->upload);
+#endif
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN)
+		if (const auto found = m_bvh_histogram_scan.find(&dispatch); found != m_bvh_histogram_scan.end()) {
+			auto& scan = found->second;
+			auto& producer = *scan.producer;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+			if (scan.radix) {
+				auto& state = *scan.radix;
+				if (!m_live.DispatchAceBvhHistogramScan(dispatch, scan.program, scan.views, *producer.clear->upload,
+				                                        producer.groups, producer.retired_histogram, &state.histogram)) {
+					return false;
+				}
+				state.morton = std::move(producer.retired_morton);
+				state.scratch.resize(producer.views.outputs[1].bytes);
+				return true;
+			}
+#endif
+			return m_live.DispatchAceBvhHistogramScan(dispatch, scan.program, scan.views, *producer.clear->upload,
+			                                         producer.groups, producer.retired_histogram);
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+		if (const auto found = m_bvh_radix.find(&dispatch); found != m_bvh_radix.end()) {
+			const auto& pass = found->second;
+			return pass.scan && pass.scan->radix &&
+			       m_live.DispatchAceBvhRadixPass(dispatch, pass.program, pass.views,
+			                                      *pass.scan->producer->clear->upload, *pass.scan->radix);
+		}
+#endif
+#endif
+#endif
+#endif
+#endif
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
+		return m_live.Dispatch(dispatch);
+#else
+		return false;
+#endif
+	}
+
 	[[noreturn]] void Reject(const char* reason, const NeoPm4::PacketLocation* where = nullptr) const {
 		CaptureComputeQueue(m_commands, m_address, *m_result);
 		if (where) {
@@ -19429,7 +22941,8 @@ private:
 		const auto publish = [&](const VisibilityIndirectBindings* outputs, NeoGuestBufferRange atomics) {
 			std::vector<uint8_t> atomics_before;
 			constexpr size_t MaxArgumentCaptureBytes = 2u * 1024u * 1024u;
-#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT) && (defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) || \
+    defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF))
 			const bool record_argument_preimage = true;
 #else
 			const bool record_argument_preimage = Config::GraphicsDebugDumpEnabled();
@@ -19445,15 +22958,25 @@ private:
 				Reject(failure->reason.c_str(), &failure->location);
 			}
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+			g_visibility_indexed_receipts = staging.CommittedIndexedReceipts(++g_visibility_indexed_generation);
+#endif
 			RememberVisibilityDrawCounts(staging, dispatches, arena.range, counts.range, atomics,
 			                             atomics_before, release32, release64);
 			g_world_visibility_compact.clear();
 			g_world_visibility_compact_lists.clear();
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF)
+			g_world_visibility_compact_empty.clear();
+#endif
 			++g_world_visibility_compact_generation;
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 			g_world_visibility_folded_compact.clear();
 #endif
 			if (outputs) {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF)
+				RememberVisibilityCompactEmpty(staging, dispatches, arena.range, counts.range, outputs->atomics,
+				                               atomics_before, release32, release64);
+#endif
 				RememberVisibilityCompactEntries(staging, dispatches, arena.range, counts.range, *outputs, release32, release64);
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 				RememberVisibilityFoldedCompactEntries(staging, dispatches, arena.range, counts.range, *outputs, release32, release64);
@@ -19604,22 +23127,164 @@ private:
 		if (m_result->error) {
 			Reject(m_result->error->reason, &m_result->error->location);
 		}
-		if (!m_result->plan || m_queue != 0x20u) {
+		if (!m_result->plan || (m_queue != 0x20u && m_queue != 0x28u)) {
 			Reject("no checked native async compute plan for this queue");
 		}
+		const auto& operations = m_result->plan->operations;
+		if (m_queue == 0x28u) {
+			const auto* start = operations.empty() ? nullptr : &operations.front();
+			const auto* wait = start ? std::get_if<NeoQueue::Wait>(&start->value) : nullptr;
+			if (!wait || start->location.header != 0xc0053c00u || wait->preflight_gate ||
+			    wait->bytes != sizeof(uint32_t) || wait->reference == 0u || wait->mask != UINT32_MAX ||
+			    wait->comparison != NeoQueue::WaitComparison::AtLeast || wait->poll_interval != 0x19u) {
+				Reject("native secondary async compute needs its checked start label", start ? &start->location : nullptr);
+			}
+		}
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
-		m_visibility_probe = MatchVisibilityQueue(*m_result->plan, m_commands, m_address);
+		if (m_queue == 0x20u) {
+			m_visibility_probe = MatchVisibilityQueue(*m_result->plan, m_commands, m_address);
+		}
 		if (m_visibility_probe) {
 			LogNeoVerbose("Neo guest matched the measured ACE visibility sequence at {:#x}\n", m_address);
 			return;
 		}
 #endif
-		const auto& operations = m_result->plan->operations;
-		const bool prepares_dispatch_resources = std::ranges::any_of(operations, [](const auto& operation) {
-			return std::holds_alternative<NeoQueue::DirectCompute>(operation.value);
-		});
+		bool prepares_dispatch_resources = false;
 		for (const auto& operation: operations) {
-			if (!LiveGraphicsSubmission::SupportsAceOperation(operation)) {
+			if (const auto* direct = std::get_if<NeoQueue::DirectCompute>(&operation.value)) {
+				if (IsAuthenticatedEmptyDispatch(*direct)) {
+					m_empty_dispatches.insert(direct);
+				} else {
+					prepares_dispatch_resources = true;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS)
+					if (auto bounds = PrepareBvhBounds(*direct)) {
+						m_bvh_bounds.emplace(direct, std::move(*bounds));
+					}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+					else if (operation.location.header == 0xc0031500u) {
+						if (auto morton = PrepareBvhMorton(*direct)) {
+							m_bvh_morton.emplace(direct, std::move(*morton));
+						}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+						else if (auto sort = PrepareBvhSort(*direct)) {
+							m_bvh_sort.emplace(direct, std::move(*sort));
+						}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY)
+						else if (auto topology = PrepareBvhTopology(*direct)) {
+							m_bvh_topology.emplace(direct, std::move(*topology));
+						}
+#endif
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_CLEAR)
+						else if (auto clear = PrepareBvhHistogramClear(*direct)) {
+							m_bvh_histogram_clear.emplace(direct, std::move(*clear));
+						}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM)
+						else if (auto histogram = PrepareBvhHistogram(*direct)) {
+							m_bvh_histogram.emplace(direct, std::move(*histogram));
+						}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN)
+						else if (auto scan = PrepareBvhHistogramScan(*direct)) {
+							m_bvh_histogram_scan.emplace(direct, std::move(*scan));
+						}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+						else if (auto pass = PrepareBvhRadix(*direct)) {
+							m_bvh_radix.emplace(direct, std::move(*pass));
+						}
+#endif
+#endif
+#endif
+#endif
+					}
+#endif
+#endif
+				}
+			}
+		}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS) && defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+		bool continues_morton = false;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+		const NeoQueue::OrderedOperation* preceding_sort = nullptr;
+		unsigned sort_pass = 0u;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY)
+		const NeoQueue::OrderedOperation* preceding_topology = nullptr;
+#endif
+#endif
+#endif
+		for (const auto& operation: operations) {
+			const auto* direct = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+			bool bvh = false;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS)
+			bvh = m_bvh_bounds.contains(direct);
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+			const bool morton = m_bvh_morton.contains(direct);
+			if (morton && !continues_morton &&
+			    !HasAceBvhFence(std::span(operations).first(static_cast<size_t>(&operation - operations.data())), 0x380u)) {
+				Reject("native BVH Morton records require their bounds event and acquire", &operation.location);
+			}
+			continues_morton = morton;
+			bvh |= morton;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+			if (const auto found = m_bvh_sort.find(direct); found != m_bvh_sort.end()) {
+				const auto prefix = std::span(operations).first(static_cast<size_t>(&operation - operations.data()));
+				if (!HasBvhSortBand(prefix, preceding_sort, sort_pass, found->second.pass)) {
+					Reject("native BVH sort requires consecutive passes and the measured band fence", &operation.location);
+				}
+				preceding_sort = &operation;
+				sort_pass = found->second.pass;
+				bvh = true;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY)
+			if (m_bvh_topology.contains(direct)) {
+				const auto prefix = std::span(operations).first(static_cast<size_t>(&operation - operations.data()));
+				if (!HasBvhTopologyFence(prefix, preceding_sort, preceding_topology)) {
+					Reject("native BVH topology requires its ordered sort and acquire", &operation.location);
+				}
+				preceding_topology = &operation;
+				bvh = true;
+			}
+#endif
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_CLEAR)
+			if (const auto found = m_bvh_histogram_clear.find(direct); found != m_bvh_histogram_clear.end()) {
+				const auto prefix = std::span(operations).first(static_cast<size_t>(&operation - operations.data()));
+				found->second.upload = FindBvhHistogramJob(prefix, *direct, found->second.output);
+				if (!found->second.upload) {
+					Reject("native BVH histogram clear requires its Morton fence and ordered job upload", &operation.location);
+				}
+				bvh = true;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM)
+			if (const auto found = m_bvh_histogram.find(direct); found != m_bvh_histogram.end()) {
+				const auto index = static_cast<size_t>(&operation - operations.data());
+				if (!found->second.clear && !MatchBvhHistogramBatch(operations, index)) {
+					Reject("native BVH histogram requires its ordered clear batch and acquire", &operation.location);
+				}
+				bvh = true;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN)
+			if (const auto found = m_bvh_histogram_scan.find(direct); found != m_bvh_histogram_scan.end()) {
+				const auto index = static_cast<size_t>(&operation - operations.data());
+				if (!found->second.producer && !MatchBvhHistogramScanBatch(operations, index)) {
+					Reject("native BVH histogram scan requires its ordered FC30 batch and acquire", &operation.location);
+				}
+				bvh = true;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+			if (const auto found = m_bvh_radix.find(direct); found != m_bvh_radix.end()) {
+				const auto index = static_cast<size_t>(&operation - operations.data());
+				if (!found->second.scan && !MatchBvhRadixPasses(operations, index)) {
+					Reject("native BVH radix sort requires its complete ordered eight-pass sequence", &operation.location);
+				}
+				bvh = true;
+			}
+#endif
+#endif
+#endif
+#endif
+#endif
+#endif
+			if (!m_empty_dispatches.contains(direct) && !bvh && !LiveGraphicsSubmission::SupportsAceOperation(operation)) {
 				Reject("native async compute operation has no verified endpoint", &operation.location);
 			}
 			const auto* wait = std::get_if<NeoQueue::Wait>(&operation.value);
@@ -19639,17 +23304,154 @@ private:
 					Reject("native async compute lost its start label", &operations.front().location);
 				}
 				if (!NeoQueue::WaitSatisfied(*wait, *value)) {
+					if (m_queue == 0x28u) {
+						// A later job in another ACE pipe cannot unblock the native FIFO.
+						Reject("native secondary async compute needs its ready start label", &operations.front().location);
+					}
 					return false;
 				}
 				m_cursor = 1;
 			}
 		}
+		std::vector<NeoQueue::SnapshotRange> programs;
+		const auto protect_program = [&](NeoQueue::SnapshotRange program) {
+			if (std::ranges::none_of(programs, [&](const auto& range) {
+			        return range.address == program.address && range.bytes == program.bytes;
+			    })) {
+				programs.push_back(program);
+			}
+		};
 		for (const auto& operation: operations) {
+			const auto* direct = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+			if (m_empty_dispatches.contains(direct)) {
+				protect_program({*direct->program_guest_va, 4u * sizeof(uint32_t)});
+				continue;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS)
+			if (const auto found = m_bvh_bounds.find(direct); found != m_bvh_bounds.end()) {
+				if (const auto* error = m_live.ReserveAceBvhBounds(found->second.output, *direct)) {
+					Reject(error, &operation.location);
+				}
+				std::ranges::for_each(found->second.code_ranges, protect_program);
+				continue;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+			if (const auto found = m_bvh_morton.find(direct); found != m_bvh_morton.end()) {
+				const auto output = m_live.ReserveAceBvhMorton(found->second.work, *direct);
+				if (!output) {
+					Reject("native BVH Morton records require complete ordered bounds and a disjoint output slice",
+					       &operation.location);
+				}
+				found->second.output = *output;
+				std::ranges::for_each(found->second.code_ranges, protect_program);
+				continue;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+			if (const auto found = m_bvh_sort.find(direct); found != m_bvh_sort.end()) {
+				const auto& sort = found->second;
+				if (!m_live.ReserveAceBvhSort(sort.table, sort.pass)) {
+					Reject("native BVH sort requires the complete ordered Morton table and prior passes", &operation.location);
+				}
+				protect_program({*direct->program_guest_va, sort.program.words.size() * sizeof(uint32_t)});
+				continue;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY)
+			if (const auto found = m_bvh_topology.find(direct); found != m_bvh_topology.end()) {
+				auto& topology = found->second;
+				topology.binding = m_live.ReserveAceBvhTopology(topology.work_address, *direct, topology.program);
+				if (!topology.binding) {
+					Reject("native BVH topology requires its complete sorted Morton table and ordered original upload",
+					       &operation.location);
+				}
+				protect_program({*direct->program_guest_va, topology.program.words.size() * sizeof(uint32_t)});
+				continue;
+			}
+#endif
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_CLEAR)
+			if (const auto found = m_bvh_histogram_clear.find(direct); found != m_bvh_histogram_clear.end()) {
+				const auto index = m_live.ReserveAceBvhOutput(found->second.output);
+				if (!index) {
+					Reject("native BVH histogram clear requires disjoint writable output", &operation.location);
+				}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM)
+				found->second.write_index = index;
+#endif
+				protect_program({*direct->program_guest_va, found->second.program.words.size() * sizeof(uint32_t)});
+				continue;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM)
+			if (const auto found = m_bvh_histogram.find(direct); found != m_bvh_histogram.end()) {
+				auto& job = found->second;
+				if (!job.clear || !job.clear->write_index) {
+					Reject("native BVH histogram needs its planned zero initializer", &operation.location);
+				}
+				if (const auto* error = m_live.ReserveAceBvhHistogram(job.views, *job.clear->write_index, job.histogram_write)) {
+					Reject(error, &operation.location);
+				}
+				protect_program({*direct->program_guest_va, job.program.words.size() * sizeof(uint32_t)});
+				continue;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN)
+			if (const auto found = m_bvh_histogram_scan.find(direct); found != m_bvh_histogram_scan.end()) {
+				auto& scan = found->second;
+				const auto* producer = scan.producer;
+				if (!producer || !producer->clear || !producer->clear->write_index || producer->histogram_write == 0u) {
+					Reject("native BVH histogram scan needs its planned FC30 writer", &operation.location);
+				}
+				size_t* scan_write = nullptr;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+				if (scan.radix) {
+					scan_write = &scan.scan_write;
+				}
+#endif
+				if (const auto* error = m_live.ReserveAceBvhHistogramScan(
+				        scan.views, *producer->clear->write_index, producer->histogram_write, scan_write)) {
+					Reject(error, &operation.location);
+				}
+				protect_program({*direct->program_guest_va, scan.program.words.size() * sizeof(uint32_t)});
+				continue;
+			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+			if (const auto found = m_bvh_radix.find(direct); found != m_bvh_radix.end()) {
+				auto& pass = found->second;
+				auto* scan = pass.scan;
+				const auto previous = pass.previous ? pass.previous->output_write : std::nullopt;
+				if (!scan || !scan->radix || !scan->scan_write || !scan->producer || !scan->producer->clear ||
+				    !scan->producer->clear->write_index || (pass.previous && !previous)) {
+					Reject("native BVH radix pass needs its planned writer chain", &operation.location);
+				}
+				const auto& producer = *scan->producer;
+				size_t index = 0u;
+				if (const auto* error = m_live.ReserveAceBvhRadixPass(
+				        pass.views, producer.views, *producer.clear->write_index, producer.histogram_write,
+				        scan->scan_write, previous, index)) {
+					Reject(error, &operation.location);
+				}
+				pass.output_write = index;
+				protect_program({*direct->program_guest_va, pass.program.words.size() * sizeof(uint32_t)});
+				continue;
+			}
+#endif
+#endif
+#endif
+#endif
+#endif
+#endif
 			if (const auto* error = m_live.Prepare(operation)) {
 				Reject(error, &operation.location);
 			}
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS)
+			if (const auto* write = std::get_if<NeoQueue::WriteData>(&operation.value)) {
+				const auto prefix = std::span(operations).first(static_cast<size_t>(&operation - operations.data()));
+				m_live.RememberAceBvhInitializer(*write, prefix);
+			}
+#endif
 		}
 		if (const auto* error = m_live.CheckSnapshotWrites(m_result->snapshots)) {
+			Reject(error);
+		}
+		if (const auto* error = m_live.CheckSnapshotWrites(programs)) {
 			Reject(error);
 		}
 		m_prepared = true;
@@ -19662,6 +23464,31 @@ private:
 	std::string m_describe;
 	std::optional<NeoQueue::PlanResult> m_result;
 	LiveGraphicsSubmission m_live;
+	std::unordered_set<const NeoQueue::DirectCompute*> m_empty_dispatches;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS)
+	std::unordered_map<const NeoQueue::DirectCompute*, PreparedBvhBounds> m_bvh_bounds;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON)
+	std::unordered_map<const NeoQueue::DirectCompute*, PreparedBvhMorton> m_bvh_morton;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_SORT)
+	std::unordered_map<const NeoQueue::DirectCompute*, PreparedBvhSort> m_bvh_sort;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY)
+	std::unordered_map<const NeoQueue::DirectCompute*, PreparedBvhTopology> m_bvh_topology;
+#endif
+#endif
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_CLEAR)
+	std::unordered_map<const NeoQueue::DirectCompute*, PreparedBvhHistogramClear> m_bvh_histogram_clear;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM)
+	std::unordered_map<const NeoQueue::DirectCompute*, PreparedBvhHistogram> m_bvh_histogram;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN)
+	std::unordered_map<const NeoQueue::DirectCompute*, PreparedBvhHistogramScan> m_bvh_histogram_scan;
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS)
+	std::unordered_map<const NeoQueue::DirectCompute*, PreparedBvhRadix> m_bvh_radix;
+#endif
+#endif
+#endif
+#endif
+#endif
+#endif
 	size_t m_cursor = 0;
 	bool m_prepared = false;
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
@@ -19774,6 +23601,8 @@ std::optional<size_t> PrepareLiveGraphicsPlan(std::stop_token stop, NeoEngineQue
 			CaptureRejectedNeoDraws(plan, address, &operation.location);
 #if defined(NEO_RENDERER_HAS_GUEST_CULL)
 			if (const auto* draw = std::get_if<NeoQueue::IndirectDraw>(&operation.value)) {
+				submission.CaptureFailedIndirectDepthAtlas(
+				    std::span(plan.operations).subspan(static_cast<size_t>(&operation - plan.operations.data())), address);
 				submission.CaptureOrderedWorldDraw(*draw, address);
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
 				submission.CaptureFailedStandaloneWorldDraw(*draw, address);
@@ -19982,6 +23811,90 @@ bool HasAtlasFence(std::span<const NeoQueue::OrderedOperation, 3> operations,
 	       acquire && acquire->kind == BarrierKind::AcquireMemory && acquire->control == acquire_control &&
 	       acquire->actions == acquire_actions && acquire->address == 0u && acquire->size == 0u;
 }
+#endif
+
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+std::optional<TileListInitializerSequence> MatchTileListInitializerSequence(
+    std::span<const NeoQueue::OrderedOperation> operations) {
+	using namespace NeoQueue;
+	constexpr std::array<uint32_t, 12> Offsets {0x0u, 0x7u, 0x13u, 0x1du, 0x30u, 0x3eu,
+	                                            0x43u, 0x4fu, 0x59u, 0x6au, 0x78u, 0x7du};
+	constexpr std::array<uint32_t, Offsets.size()> Headers {0xc0055000u, 0xc0064900u, 0xc0053c00u, 0xc0065800u,
+	    0xc0031500u, 0xc0031500u, 0xc0064900u, 0xc0053c00u, 0xc0065800u, 0xc0031500u, 0xc0031500u, 0xc0064900u};
+	if (operations.size() < Offsets.size()) {
+		return std::nullopt;
+	}
+	const auto ops = operations.first<Offsets.size()>();
+	const auto& start = ops.front().location;
+	for (size_t i = 0; i < ops.size(); ++i) {
+		const auto& location = ops[i].location;
+		if (location.buffer_guest_va != start.buffer_guest_va || location.dword_offset < start.dword_offset ||
+		    location.dword_offset - start.dword_offset != Offsets[i] || location.header != Headers[i]) {
+			return std::nullopt;
+		}
+	}
+	const auto* dma = std::get_if<DmaCopy>(&ops[0].value);
+	const auto* done = std::get_if<Release>(&ops[11].value);
+	if (!dma || dma->bytes != TileListPitchUploadBytes || !HasAtlasFence(ops.subspan<1, 3>(), 0x528u) ||
+	    !HasAtlasFence(ops.subspan<6, 3>(), 0x528u) || !done || done->barrier.kind != BarrierKind::ReleaseMemory ||
+	    done->barrier.control != 0x06000528u || done->barrier.actions != 0x20010000u ||
+	    done->barrier.size != sizeof(uint32_t) || done->data != ReleaseData::Immediate32 || done->interrupt_context) {
+		return std::nullopt;
+	}
+	const auto& start_release = std::get<Release>(ops[1].value).barrier;
+	const auto& middle_release = std::get<Release>(ops[6].value).barrier;
+	if (start_release.address != middle_release.address) {
+		return std::nullopt;
+	}
+	TileListInitializerSequence result {
+	    .upload = *dma,
+	    .releases = {{{start_release.address, start_release.size}, {middle_release.address, middle_release.size},
+	                  {done->barrier.address, done->barrier.size}}},
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP)
+	    .completion = ops.back().location,
+#endif
+	};
+	constexpr std::array<size_t, 4> dispatch_rows {4u, 5u, 9u, 10u};
+	for (size_t i = 0; i < dispatch_rows.size(); ++i) {
+		const auto* dispatch = std::get_if<DirectCompute>(&ops[dispatch_rows[i]].value);
+		const auto expected = i % 2u == 0u ? TileListInitializer::Setup : TileListInitializer::Clear;
+		if (!dispatch || LiveGraphicsSubmission::GetTileListInitializer(*dispatch) != expected) {
+			return std::nullopt;
+		}
+		result.dispatches[i] = *dispatch;
+	}
+	return result;
+}
+
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP)
+std::optional<NeoQueue::SnapshotRange> MatchTileListRasterSetup(std::span<const NeoQueue::OrderedOperation, 7> ops) {
+	using namespace NeoQueue;
+	constexpr std::array Offsets {0u, 0xcu, 0x16u, 0x2au, 0x2fu, 0x3bu, 0x45u};
+	constexpr std::array Headers {0xc0064900u, 0xc0053c00u, 0xc0065800u, 0xc0031500u,
+	                              0xc0064900u, 0xc0053c00u, 0xc0065800u};
+	const auto& start = ops.front().location;
+	for (size_t i = 0; i < ops.size(); ++i) {
+		const auto& location = ops[i].location;
+		if (location.buffer_guest_va != start.buffer_guest_va || location.dword_offset < start.dword_offset ||
+		    location.dword_offset - start.dword_offset != Offsets[i] || location.header != Headers[i]) {
+			return std::nullopt;
+		}
+	}
+	const auto* dispatch = std::get_if<DirectCompute>(&ops[3].value);
+	if (!dispatch || !LiveGraphicsSubmission::IsTileListRasterSetupDispatch(*dispatch) ||
+	    !HasAtlasFence(ops.first<3>(), 0x528u) || !HasAtlasFence(ops.last<3>(), 0x528u)) {
+		return std::nullopt;
+	}
+	const auto& before = std::get<Release>(ops[0].value);
+	const auto& after = std::get<Release>(ops[4].value);
+	if (before.barrier.address != after.barrier.address || before.value >= UINT32_MAX ||
+	    after.value != before.value + 1u) {
+		return std::nullopt;
+	}
+	return SnapshotRange {before.barrier.address, before.barrier.size};
+}
+#endif
 #endif
 
 #if defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
@@ -20851,6 +24764,7 @@ size_t NextPackedGridFence(const NeoQueue::Plan& plan, PackedGridCheckpointAncho
 	const auto ops = std::span(plan.operations);
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_PERMUTE_CONCAT)
 	bool final_permutation = false;
+	bool external_permutation = false;
 	bool final_upload = false;
 #endif
 	for (size_t i = start; i < ops.size(); ++i) {
@@ -20862,6 +24776,7 @@ size_t NextPackedGridFence(const NeoQueue::Plan& plan, PackedGridCheckpointAncho
 			if (LiveGraphicsSubmission::IsPackedGridDispatch(*dispatch)) {
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_PERMUTE_CONCAT)
 				final_permutation |= dispatch->rsrc1 == 0x402c00c1u && dispatch->launch.counts[0] == 21u;
+				external_permutation |= dispatch->rsrc1 == 0x402c00c1u && dispatch->launch.counts[0] == 242u;
 #endif
 				continue;
 			}
@@ -20869,17 +24784,27 @@ size_t NextPackedGridFence(const NeoQueue::Plan& plan, PackedGridCheckpointAncho
 		}
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_PERMUTE_CONCAT)
 		if (const auto* copy = std::get_if<DmaCopy>(&op.value)) {
-			if (i != start + 2u || op.location.header != 0xc0055000u || copy->bytes != 0x560u ||
+			const auto dispatches = external_permutation ? 1u : 2u;
+			if (i != start + dispatches || op.location.header != 0xc0055000u || copy->bytes != 0x560u ||
 			    copy->destination != 0x10dea5a000ull ||
-			    ops[i - 1u].location.dword_offset != ops[i - 2u].location.dword_offset + 9u ||
 			    op.location.dword_offset != ops[i - 1u].location.dword_offset + 5u) {
 				break;
 			}
-			const auto* first = std::get_if<DirectCompute>(&ops[i - 2u].value);
-			const auto* second = std::get_if<DirectCompute>(&ops[i - 1u].value);
-			if (!first || !second || !LiveGraphicsSubmission::IsPackedGridFinalPermutation(*first) ||
-			    !LiveGraphicsSubmission::IsPackedGridFinalPermutation(*second)) {
+			const auto* last = std::get_if<DirectCompute>(&ops[i - 1u].value);
+			if (!last) {
 				break;
+			}
+			if (external_permutation) {
+				if (final_permutation || !LiveGraphicsSubmission::IsPackedGridExternalPermutation(*last)) {
+					break;
+				}
+			} else {
+				const auto* first = std::get_if<DirectCompute>(&ops[i - 2u].value);
+				if (!first || !LiveGraphicsSubmission::IsPackedGridFinalPermutation(*first) ||
+				    !LiveGraphicsSubmission::IsPackedGridFinalPermutation(*last) ||
+				    ops[i - 1u].location.dword_offset != ops[i - 2u].location.dword_offset + 9u) {
+					break;
+				}
 			}
 			final_upload = true;
 			continue;
@@ -20897,7 +24822,8 @@ size_t NextPackedGridFence(const NeoQueue::Plan& plan, PackedGridCheckpointAncho
 		// the consecutive ordered operations here cannot hide an intervening GPU effect.
 		const bool measured_spacing =
 #if defined(NEO_RENDERER_HAS_GUEST_PACKED_GRID_PERMUTE_CONCAT)
-		    final_permutation ? final_upload && i == start + 3u && release_offset == end + 0x7u :
+		    (final_permutation || external_permutation)
+		        ? final_upload && i == start + (external_permutation ? 2u : 3u) && release_offset == end + 0x7u :
 #endif
 		    release_offset == end + 0x5u || release_offset == end + 0x9u || release_offset == end + 0xbu;
 		if (release.barrier.address == anchor.label && measured_spacing &&
@@ -21236,6 +25162,11 @@ std::optional<size_t> SceneCheckpointDispatchCount(std::span<const NeoQueue::Ord
 			}
 			candidate = SceneBlurProgramKind(program->hash);
 		}
+		// Each record pass sizes its own launch. Both can fit in one group.
+		if (kind == Kind::SceneE19d && expected[i] == Kind::Scene31f9Second &&
+		    candidate == Kind::Scene31f9First) {
+			continue;
+		}
 #endif
 		if (candidate != expected[i]) {
 			return std::nullopt;
@@ -21401,6 +25332,7 @@ void SubmitAtOffscreenFence(std::stop_token stop, NeoEngineQueue& engine, std::s
 #endif
 	Plan pending;
 	std::array<bool, 2> captured_indexed_candidates {};
+	bool captured_rg32_candidate = false;
 	while (!stop.stop_requested()) {
 		if (state.error) {
 			if (state.diagnostic_prefix) {
@@ -21432,6 +25364,17 @@ void SubmitAtOffscreenFence(std::stop_token stop, NeoEngineQueue& engine, std::s
 		                          std::make_move_iterator(current.operations.end()));
 		const bool at_fence = next_rewind && EndsWithOffscreenFence(pending);
 		if ((at_fence || !next_rewind) && !pending.operations.empty()) {
+			if (!captured_rg32_candidate && Config::GraphicsDebugDumpEnabled()) {
+				const auto strip = std::ranges::find_if(pending.operations, [](const auto& operation) {
+					const auto* draw = std::get_if<NeoGraphics::FirstDraw>(&operation.value);
+					return draw && IsNeoRg32InstancedStripCapture(*draw);
+				});
+				if (strip != pending.operations.end()) {
+					// The ordered collector reports any backing still owned by a queued writer.
+					CaptureNeoRg32InstancedStripCandidate(pending, address, strip->location);
+					captured_rg32_candidate = true;
+				}
+			}
 			if (Config::GraphicsDebugDumpEnabled() &&
 			    !(captured_indexed_candidates[0] && captured_indexed_candidates[1])) {
 				// Collect a candidate of each index extent even when an earlier draw stops this segment.
@@ -21516,6 +25459,35 @@ void SubmitAtOffscreenFence(std::stop_token stop, NeoEngineQueue& engine, std::s
 				              DescribePacket(prefix.operations.back().location));
 				return true;
 			};
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP) && defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR) && \
+    defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_CULL)
+			if (auto setup = MatchTileListInitializerSequence(pending.operations)) {
+				if (!submission.AuthorizeTileListInitializerSequence(std::move(*setup))) {
+					StopNeoGuest(fmt::format("{} repeats the native tile-list setup sequence", describe));
+				}
+				if (!execute_prefix(4u, "tile-list setup pitch DMA fence", false, false) ||
+				    !execute_prefix(1u, "81DF tile-list setup", false, false) ||
+				    !execute_prefix(4u, "739C tile-list clear fence", false, false) ||
+				    !execute_prefix(1u, "81DF tile-list setup", false, false) ||
+				    !execute_prefix(2u, "739C tile-list clear release", false, false)) {
+					return;
+				}
+#if defined(NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP)
+				constexpr size_t RasterSetupOperations = 7u;
+				if (pending.operations.size() >= RasterSetupOperations) {
+					const auto ops = std::span(pending.operations).first<RasterSetupOperations>();
+					if (const auto label = MatchTileListRasterSetup(ops)) {
+						if (!submission.AuthorizeTileListRasterSetup(ops[3].location, *label)) {
+							StopNeoGuest(fmt::format("{} lost the ordered tile-list raster setup companion", describe));
+						}
+						if (!execute_prefix(RasterSetupOperations, "12A4 tile-list raster setup fence", false, false)) {
+							return;
+						}
+					}
+				}
+#endif
+			}
+#endif
 			const auto is_draw = [](const auto& op) {
 				return std::holds_alternative<NeoGraphics::FirstDraw>(op.value) ||
 				       std::holds_alternative<NeoQueue::IndirectDraw>(op.value) ||
@@ -21523,29 +25495,60 @@ void SubmitAtOffscreenFence(std::stop_token stop, NeoEngineQueue& engine, std::s
 			};
 			auto cull = FindCullCheckpoint(pending);
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+#if defined(NEO_RENDERER_HAS_GPU_DEPTH_ATLAS_VALIDATION) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+			const auto is_table_depth_atlas_draw = [](const OrderedOperation& operation) {
+				const auto* direct = std::get_if<NeoGraphics::FirstDraw>(&operation.value);
+				return direct && LiveGraphicsSubmission::IsDepthAtlasTableRaster(*direct);
+			};
+#endif
 			const auto is_ace_capture_draw = [](const OrderedOperation& operation) {
 				const auto* indirect = std::get_if<NeoQueue::IndirectDraw>(&operation.value);
 				return indirect && LiveGraphicsSubmission::IsOrderedAceWorldCaptureDraw(*indirect);
 			};
-			const auto execute_before_ace_capture = [&](auto capture_draw) {
-				const auto preceding_draw = std::find_if(pending.operations.begin(), capture_draw, is_draw);
-				const bool retire_draw = preceding_draw != capture_draw;
-				const auto boundary = retire_draw ? std::next(preceding_draw) : capture_draw;
+			const auto execute_before_ordered_draw = [&](auto ordered_draw) {
+				const auto preceding_draw = std::find_if(pending.operations.begin(), ordered_draw, is_draw);
+				const bool retire_draw = preceding_draw != ordered_draw;
+				const auto boundary = retire_draw ? std::next(preceding_draw) : ordered_draw;
 				const size_t count = static_cast<size_t>(boundary - pending.operations.begin());
 				return execute_prefix(count, "ordered draw input fence", false, false, retire_draw);
 			};
+			const auto needs_ordered_draw_inputs = [&](const OrderedOperation& operation) {
+#if defined(NEO_RENDERER_HAS_GPU_DEPTH_ATLAS_VALIDATION) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+				if (is_table_depth_atlas_draw(operation)) {
+					return true;
+				}
+#endif
+				if (is_ace_capture_draw(operation)) {
+					return true;
+				}
+				if (const auto* indirect = std::get_if<NeoQueue::IndirectDraw>(&operation.value);
+				    indirect && IsEnabledAceCompactGs9546(indirect->draw) && DecodeWorldAttachments(indirect->draw)) {
+					return true;
+				}
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_16D7)
+				const auto* direct = std::get_if<NeoGraphics::FirstDraw>(&operation.value);
+				return direct && NeoWorldMrt::PaletteColorDiagnosticRaster(*direct) &&
+				       DecodeWorldAttachments(*direct).has_value();
+#else
+				return false;
+#endif
+			};
 			while (cull) {
 				const auto end = pending.operations.begin() + *cull;
-				const auto capture_draw = std::find_if(pending.operations.begin(), end, is_ace_capture_draw);
-				if (capture_draw == end) {
+				const auto ordered_draw = std::find_if(pending.operations.begin(), end, needs_ordered_draw_inputs);
+				if (ordered_draw == end) {
 					break;
 				}
 				// A later cull checkpoint cannot preflight a draw before its attachment writers retire.
-				if (capture_draw == pending.operations.begin()) {
-					if (!execute_prefix(1u, "ordered capture draw", false, false, true)) {
+				if (ordered_draw == pending.operations.begin()) {
+					bool world_draw = true;
+#if defined(NEO_RENDERER_HAS_GPU_DEPTH_ATLAS_VALIDATION) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+					world_draw = !is_table_depth_atlas_draw(*ordered_draw);
+#endif
+					if (!execute_prefix(1u, world_draw ? "ordered world draw" : "depth atlas draw", false, false, world_draw)) {
 						return;
 					}
-				} else if (!execute_before_ace_capture(capture_draw)) {
+				} else if (!execute_before_ordered_draw(ordered_draw)) {
 					return;
 				}
 				cull = FindCullCheckpoint(pending);
@@ -21645,10 +25648,22 @@ void SubmitAtOffscreenFence(std::stop_token stop, NeoEngineQueue& engine, std::s
 				}
 				return std::get_if<NeoGraphics::FirstDraw>(&operation.value);
 			};
+			const auto is_rg32_diagnostic = [](const OrderedOperation& operation) {
+				const auto* draw = std::get_if<NeoGraphics::FirstDraw>(&operation.value);
+				return draw && Config::GraphicsDebugDumpEnabled() && IsNeoRg32InstancedStripCapture(*draw);
+			};
 			bool captured_world_inputs = false;
 			size_t remaining_world_input_bytes = 64u * 1024u * 1024u;
 			while (true) {
 				const auto next_draw = std::ranges::find_if(pending.operations, [&](const auto& operation) {
+#if defined(NEO_RENDERER_HAS_GPU_DEPTH_ATLAS_VALIDATION) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+					if (is_table_depth_atlas_draw(operation)) {
+						return true;
+					}
+#endif
+					if (is_rg32_diagnostic(operation)) {
+						return true;
+					}
 					const auto* draw = world_state(operation);
 					if (const auto* indirect = std::get_if<NeoQueue::IndirectDraw>(&operation.value)) {
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY) && defined(NEO_RENDERER_HAS_GUEST_WORKLIST)
@@ -21712,19 +25727,74 @@ void SubmitAtOffscreenFence(std::stop_token stop, NeoEngineQueue& engine, std::s
 					continue;
 				}
 #endif
+#if defined(NEO_RENDERER_HAS_GUEST_STENCIL_MATERIAL) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_RECTANGLE)
+				const auto material = std::find_if(pending.operations.begin(), next_draw, [](const auto& operation) {
+					const auto* dispatch = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+					return dispatch && IsWorldMaterialResolve(*dispatch);
+				});
+				if (material != next_draw) {
+					const auto preceding = static_cast<size_t>(material - pending.operations.begin());
+					if (preceding != 0u ? !execute_prefix(preceding, "material resolve inputs", false, false)
+					                    : !execute_prefix(1u, "world material resolve", false, false)) {
+						return;
+					}
+					continue;
+				}
+#endif
 				if (next_draw == pending.operations.end()) {
 					break;
 				}
 				// A world draw publishes its disjoint guest attachments only after the native
 				// fence. The following draw then preflights against those completed contents.
 				const size_t checkpoint = static_cast<size_t>(next_draw - pending.operations.begin()) + 1u;
-				if (checkpoint > 1u && is_ace_capture_draw(*next_draw)) {
-					if (!execute_before_ace_capture(next_draw)) {
+				if (checkpoint >= 4u && is_rg32_diagnostic(*next_draw)) {
+					const auto fence = std::span(pending.operations).subspan(checkpoint - 4u, 3u);
+					const auto* fill = std::get_if<DirectCompute>(&fence[0].value);
+					const auto* release = std::get_if<Release>(&fence[1].value);
+					const auto* wait = std::get_if<Wait>(&fence[2].value);
+					if (fill && fill->launch.initiator == 0x61u && fill->rsrc1 == 0x402c0041u &&
+					    fill->rsrc2 == 0x90u && fill->launch.counts == std::array {0x1e00u, 1u, 1u} &&
+					    release && release->barrier.control == 0x528u && release->barrier.actions == 0x20010000u &&
+					    release->data == ReleaseData::Immediate32 && !release->interrupt_context &&
+					    wait && !wait->preflight_gate && wait->bytes == sizeof(uint32_t) &&
+					    wait->comparison == WaitComparison::Equal && wait->address == release->barrier.address &&
+					    wait->reference == release->value && wait->mask == UINT32_MAX &&
+					    std::ranges::all_of(fence, [&](const auto& operation) {
+						    return operation.location.buffer_guest_va == next_draw->location.buffer_guest_va;
+					    })) {
+						// Complete the guest's original metadata fence before recording the strip's inputs.
+						if (!execute_prefix(checkpoint - 1u, "RG32 strip metadata fence", false, false)) {
+							return;
+						}
+						continue;
+					}
+				}
+#if defined(NEO_RENDERER_HAS_GPU_DEPTH_ATLAS_VALIDATION) && defined(NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE)
+				if (is_table_depth_atlas_draw(*next_draw)) {
+					if (checkpoint > 1u ? !execute_before_ordered_draw(next_draw)
+					                    : !execute_prefix(1u, "depth atlas draw", false, false)) {
 						return;
 					}
 					continue;
 				}
-				if (std::holds_alternative<NeoQueue::IndexedIndirectDraw>(next_draw->value)) {
+#endif
+				if (checkpoint > 1u && is_ace_capture_draw(*next_draw)) {
+					if (!execute_before_ordered_draw(next_draw)) {
+						return;
+					}
+					continue;
+				}
+				if (const auto* indexed = std::get_if<NeoQueue::IndexedIndirectDraw>(&next_draw->value)) {
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED) && defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+					if (checkpoint > 1u && GetIndexedWorldRaster(indexed->draw)) {
+						if (!execute_prefix(checkpoint - 1u, "indexed draw prelude", false, false)) {
+							return;
+						}
+						continue;
+					}
+#else
+					(void)indexed;
+#endif
 					if (!execute_prefix(checkpoint, "indexed indirect draw", false, false)) {
 						return;
 					}
@@ -22200,12 +26270,20 @@ void ShutdownNeoGuestRenderer() {
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY)
 	g_visibility_depth = {};
 #if defined(NEO_RENDERER_HAS_GUEST_WORKLIST) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+	g_visibility_indexed_receipts.clear();
+	++g_visibility_indexed_generation;
+#endif
 	g_world_visibility_counts.clear();
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_175D)
 	g_world_visibility_append_counts.clear();
 #endif
 	g_world_visibility_compact.clear();
 	g_world_visibility_compact_lists.clear();
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF)
+	g_world_visibility_compact_empty.clear();
+#endif
+
 	++g_world_visibility_compact_generation;
 #if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED)
 	g_world_visibility_arena = {};

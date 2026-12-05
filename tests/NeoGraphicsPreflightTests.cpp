@@ -486,10 +486,14 @@ TEST_F(NeoGraphicsPreflight, KeepsCumulativeStructuralReadBudgetAcrossRewind) {
 	constexpr uint32_t rewind = KYTY_PM4(2, Pm4::IT_REWIND, 0);
 	constexpr unsigned first_part = NeoPm4::MaxDwords / 2u;
 	constexpr unsigned full = NeoPm4::MaxDwords;
-	uint32_t commands[] = {noop, first_part, rewind, 0u,
-	                       noop, full, noop, full, noop, full, noop, 0u,
-	                       rewind, 0u, noop, 1u};
-	commands[11] = NeoPm4::MaxResumedDwords - first_part - 3u * full - std::size(commands);
+	constexpr size_t full_reads = NeoPm4::MaxResumedDwords / full - 1u;
+	std::vector<uint32_t> commands {noop, first_part, rewind, 0u};
+	for (size_t i = 0; i < full_reads; ++i) {
+		commands.insert(commands.end(), {noop, full});
+	}
+	const auto tail = commands.size();
+	commands.insert(commands.end(), {noop, 0u, rewind, 0u, noop, 1u});
+	commands[tail + 1u] = NeoPm4::MaxResumedDwords - first_part - full_reads * full - commands.size();
 	const std::vector<uint32_t> table(full);
 	const GuestBuffer memory[] = {{0x1000, commands}, {0x2000, table}};
 	buffers = memory;
@@ -506,11 +510,11 @@ TEST_F(NeoGraphicsPreflight, KeepsCumulativeStructuralReadBudgetAcrossRewind) {
 	ASSERT_EQ(walker.Begin(commands, ReadGuestTail, 0x1000, visitor, error), WalkAction::Pause);
 	commands[3] = 0x80000000u;
 	ASSERT_EQ(walker.Resume(commands[3], visitor, error), WalkAction::Pause);
-	commands[13] = 0x80000000u;
+	commands[tail + 3u] = 0x80000000u;
 	reads.clear();
-	ASSERT_EQ(walker.Resume(commands[13], visitor, error), WalkAction::Error);
+	ASSERT_EQ(walker.Resume(commands[tail + 3u], visitor, error), WalkAction::Error);
 	ASSERT_TRUE(error);
-	EXPECT_EQ(error->location.dword_offset, 14u);
+	EXPECT_EQ(error->location.dword_offset, tail + 4u);
 	EXPECT_EQ(error->referenced_guest_va, 0x2000u);
 	EXPECT_STREQ(error->reason, "guest PM4 read budget exceeded");
 	ASSERT_TRUE(error->read_budget);
@@ -518,7 +522,7 @@ TEST_F(NeoGraphicsPreflight, KeepsCumulativeStructuralReadBudgetAcrossRewind) {
 	EXPECT_EQ(error->read_budget->requested_dwords, 1u);
 	EXPECT_EQ(error->read_budget->limit_dwords, NeoPm4::MaxResumedDwords);
 	ASSERT_EQ(reads.size(), 1u);
-	EXPECT_EQ(reads.front().first, 0x1030u);
+	EXPECT_EQ(reads.front().first, 0x1000u + (tail + 2u) * sizeof(uint32_t));
 }
 
 TEST_F(NeoGraphicsPreflight, ResumedReadBudgetDoesNotAllowAnOversizedIndirectBuffer) {
@@ -647,9 +651,10 @@ TEST_F(NeoGraphicsPreflight, BoundsRefreshReadsSeparatelyFromStructuralReads) {
 	EXPECT_EQ(reads.size(), rewinds);
 }
 
-TEST_F(NeoGraphicsPreflight, BoundsRewindPausesEvenWithSmallTails) {
+TEST_F(NeoGraphicsPreflight, ResumesLongSequenceWithinRefreshBudget) {
 	using NeoPm4::WalkAction;
-	std::vector<uint32_t> commands((NeoPm4::MaxRewindPauses + 1u) * 2u);
+	constexpr size_t rewinds = 128u;
+	std::vector<uint32_t> commands(rewinds * 2u);
 	for (size_t i = 0; i < commands.size(); i += 2u) {
 		commands[i] = KYTY_PM4(2, Pm4::IT_REWIND, 0);
 		commands[i + 1u] = 0x80000000u;
@@ -662,13 +667,15 @@ TEST_F(NeoGraphicsPreflight, BoundsRewindPausesEvenWithSmallTails) {
 	NeoPm4::ResumableWalk walker;
 	std::optional<NeoPm4::Error> error;
 	ASSERT_EQ(walker.Begin(commands, ReadGuestTail, 0x1000, visitor, error), WalkAction::Pause);
-	for (size_t i = 1; i < NeoPm4::MaxRewindPauses; ++i) {
+	for (size_t i = 1; i < rewinds; ++i) {
 		ASSERT_EQ(walker.Resume(0x80000000u, visitor, error), WalkAction::Pause);
+		ASSERT_TRUE(walker.PausedRewind());
+		EXPECT_EQ(walker.PausedRewind()->location.dword_offset, i * 2u);
 	}
-	ASSERT_EQ(walker.Resume(0x80000000u, visitor, error), WalkAction::Error);
-	ASSERT_TRUE(error);
-	EXPECT_STREQ(error->reason, "guest PM4 REWIND pause limit exceeded");
+	EXPECT_EQ(walker.Resume(0x80000000u, visitor, error), WalkAction::Continue);
+	EXPECT_FALSE(error);
 	EXPECT_FALSE(walker.PausedRewind());
+	EXPECT_EQ(reads.size(), rewinds);
 }
 
 TEST_F(NeoGraphicsPreflight, RetainsIndirectDepthAcrossRewind) {

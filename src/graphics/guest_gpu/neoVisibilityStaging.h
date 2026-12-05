@@ -7,6 +7,7 @@
 
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY)
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -27,6 +28,28 @@ struct Binding {
 	Role role;
 	Range range;
 };
+
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+constexpr uint32_t IndexedInstanceLimit = 32u;
+
+constexpr bool IsIndexedInstanceProducer(uint64_t hash) {
+	return hash == 0x2a1be7bc6e4ece70ull || hash == 0x292fe274938575f6ull;
+}
+
+struct IndexedInstanceReceipt {
+	Range count;
+	Range remap;
+	uint64_t producer;
+	uint32_t phase;
+	uint32_t instances;
+};
+
+struct PublishedIndexedInstanceReceipt {
+	IndexedInstanceReceipt source;
+	uint64_t generation;
+	std::array<uint32_t, IndexedInstanceLimit> remap_words;
+};
+#endif
 
 struct Callbacks {
 	void* user;
@@ -259,6 +282,63 @@ public:
 		});
 	}
 
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+	// Called immediately after the dispatch's raw writes have retired.
+	void RetainIndexedReceipts(uint64_t producer, std::span<const NeoGuestVisibilityIndexedReceipt> receipts) {
+		if (!IsIndexedInstanceProducer(producer) || m_error || m_active || m_committed || m_next == 0u ||
+		    receipts.size() > RangeLimit - m_indexed_receipts.size()) {
+			return;
+		}
+		const auto phase = m_next - 1u;
+		const auto previous_size = m_indexed_receipts.size();
+		for (const auto& receipt: receipts) {
+			const Range count {receipt.instance_word_va, sizeof(uint32_t)};
+			if (receipt.reserved != 0u || receipt.instances == 0u || receipt.instances > IndexedInstanceLimit ||
+			    receipt.remap.bytes != uint64_t {receipt.instances} * sizeof(uint32_t) ||
+			    !Valid(count) || !Valid(receipt.remap) || Overlaps(count, receipt.remap)) {
+				m_indexed_receipts.resize(previous_size);
+				return;
+			}
+			m_indexed_receipts.push_back({count, receipt.remap, producer, phase, receipt.instances});
+		}
+		auto appended = std::span(m_indexed_receipts).subspan(previous_size);
+		const auto count_address = [](const auto& receipt) { return receipt.count.address; };
+		std::ranges::sort(appended, {}, count_address);
+		if (std::ranges::adjacent_find(appended, {}, count_address) != appended.end()) {
+			m_indexed_receipts.resize(previous_size);
+		}
+	}
+
+	// The caller still has to retire the original queue release stores before exposing these receipts.
+	[[nodiscard]] std::vector<PublishedIndexedInstanceReceipt> CommittedIndexedReceipts(uint64_t generation) const {
+		std::vector<PublishedIndexedInstanceReceipt> published;
+		if (!m_committed || generation == 0u) {
+			return published;
+		}
+		const auto copy_latest = [&](Range range, uint32_t phase, void* output) {
+			return VisitLatest(range, [&](Range part, const Layer* writer) {
+				if (!writer || writer->role != Role::Arena || writer->ordinal != phase ||
+				    part.bytes != range.bytes || writer->range.address != range.address ||
+				    writer->range.bytes != range.bytes) {
+					return false;
+				}
+				std::memcpy(output, writer->data.data(), writer->data.size());
+				return true;
+			});
+		};
+		published.reserve(m_indexed_receipts.size());
+		for (const auto& receipt: m_indexed_receipts) {
+			PublishedIndexedInstanceReceipt record {receipt, generation, {}};
+			uint32_t instances = 0;
+			if (copy_latest(receipt.count, receipt.phase, &instances) && instances == receipt.instances &&
+			    copy_latest(receipt.remap, receipt.phase, record.remap_words.data())) {
+				published.push_back(record);
+			}
+		}
+		return published;
+	}
+#endif
+
 private:
 	// The matched route has 12 direct dispatches and one indirect dispatch.
 	static constexpr uint32_t PhaseLimit = 13;
@@ -490,6 +570,9 @@ private:
 	std::vector<Binding> m_envelope;
 	std::vector<Range> m_immutable;
 	std::vector<Layer> m_layers;
+#if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS)
+	std::vector<IndexedInstanceReceipt> m_indexed_receipts;
+#endif
 	uint64_t m_read_bytes = 0;
 	size_t m_read_count = 0;
 	uint32_t m_next = 0;

@@ -18,12 +18,14 @@ using NeoPm4::VisitResult;
 using NeoPm4::WalkAction;
 
 constexpr size_t MaxOperations        = 4096;
+constexpr size_t MaxAceOperations     = 32768;
 constexpr size_t MaxDrawSnapshotBytes = 16u * 1024u * 1024u;
 constexpr uint64_t GuestAddressLimit = uint64_t {1} << 48u;
 
 // Compute state is stored inline in the operation. The shared operation
 // limit bounds every fixed-size snapshot. Draw register storage has its own budget.
 static_assert(MaxOperations * sizeof(OrderedOperation) <= 2u * 1024u * 1024u);
+static_assert(MaxAceOperations * sizeof(OrderedOperation) <= 16u * 1024u * 1024u);
 
 bool Overlaps(SnapshotRange first, SnapshotRange second) {
 	return first.address < second.address ? second.address - first.address < first.bytes
@@ -74,6 +76,9 @@ public:
 			if (copy) {
 				destination = {copy->destination, copy->bytes};
 				reason = "DMA destination overlaps a PM4 snapshot";
+			} else if (const auto* write = std::get_if<WriteData>(&operation.value)) {
+				destination = {write->destination, write->Bytes()};
+				reason = "WRITE_DATA destination overlaps a PM4 snapshot";
 			} else if (release && release->barrier.kind == BarrierKind::CopyReferenceClock) {
 				destination = {release->barrier.address, release->barrier.size};
 				reason = "COPY_DATA destination overlaps a PM4 snapshot";
@@ -150,6 +155,7 @@ public:
 				case Pm4::IT_ACQUIRE_MEM:
 				case Pm4::IT_RELEASE_MEM:
 				case Pm4::IT_COPY_DATA:
+				case Pm4::IT_WRITE_DATA:
 				case Pm4::IT_DISPATCH_INDIRECT:
 				case Pm4::IT_WAIT_REG_MEM: break;
 				default: return reader.Reject(packet.location, "unsupported compute queue PM4 packet");
@@ -198,7 +204,9 @@ public:
 			case Pm4::IT_DISPATCH_INDIRECT: return DispatchIndirect(packet, reader);
 			case Pm4::IT_WAIT_REG_MEM: return WaitMemory(packet, reader, body, 0);
 			case Pm4::IT_COPY_DATA: return CopyReferenceClock(packet, reader);
-			case Pm4::IT_WRITE_DATA: return reader.RejectWithPayload(packet, "unsupported graphics WRITE_DATA payload");
+			case Pm4::IT_WRITE_DATA:
+				return compute ? DecodeWriteData(packet, reader)
+				               : reader.RejectWithPayload(packet, "unsupported graphics WRITE_DATA payload");
 			case Pm4::IT_DMA_DATA: return DecodeDmaCopy(packet, reader);
 			case Pm4::IT_REWIND: return Rewind(packet, reader, acquired_rewinds);
 			case Pm4::IT_NUM_INSTANCES:
@@ -315,6 +323,20 @@ private:
 		return {WalkAction::Continue, suffix.size()};
 	}
 
+	VisitResult DecodeWriteData(const Packet& packet, GuestReader& reader) {
+		const auto body = packet.body;
+		// ACE uploads consecutive DWORDs into GL2 memory, optionally requesting write confirmation.
+		if (body.size() < 4u || (body[0] != 0x200u && body[0] != 0x00100200u)) {
+			return reader.RejectWithPayload(packet, "unsupported compute WRITE_DATA controls");
+		}
+		const auto address = DecodeAddress(body[1], body[2]);
+		const auto words = body.subspan(3u);
+		if (!IsWordAddress(address, sizeof(uint32_t)) || address > GuestAddressLimit - words.size_bytes()) {
+			return reader.Reject(packet.location, "invalid compute WRITE_DATA destination", address);
+		}
+		return Append(packet, reader, WriteData {body[0], address, {words.begin(), words.end()}});
+	}
+
 	VisitResult DecodeDmaCopy(const Packet& packet, GuestReader& reader) {
 		const auto body = packet.body;
 		// The observed CP-synchronous GL2 memory-to-memory transfer, with incrementing addresses.
@@ -339,7 +361,8 @@ private:
 
 	VisitResult Append(const Packet& packet, GuestReader& reader, Operation operation,
 	                   size_t extra_dwords = 0) {
-		if (m_operations == MaxOperations) {
+		const auto limit = m_engine == QueueEngine::Compute ? MaxAceOperations : MaxOperations;
+		if (m_operations == limit) {
 			return reader.Reject(packet.location, "Neo queue operation limit exceeded");
 		}
 		m_plan.operations.push_back({packet.location, std::move(operation)});
@@ -480,20 +503,30 @@ private:
 		                                         Pm4::COMPUTE_DISPATCH_INITIATOR_ORDER_MODE;
 		constexpr uint32_t GroupWave32Initiator = GroupWave64Initiator |
 		    (Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_MASK << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT);
+		constexpr uint32_t ThreadWave64Initiator = GroupWave64Initiator |
+		    Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS;
+		constexpr uint32_t ThreadWave32Initiator = GroupWave32Initiator |
+		    Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS;
 		const bool compute = m_engine == QueueEngine::Compute;
+		const char* invalid = compute ? "unsupported compute DISPATCH_INDIRECT payload"
+		                              : "unsupported graphics DISPATCH_INDIRECT payload";
 		if ((compute ? body.size() != 3 || body[1] > 0xffffu
-		             : body.size() != 2 || m_compute_indirect_base == 0) ||
-		    (body.back() != GroupWave64Initiator && (compute || body.back() != GroupWave32Initiator))) {
-			return reader.Reject(packet.location, compute ? "unsupported compute DISPATCH_INDIRECT payload"
-			                                             : "unsupported graphics DISPATCH_INDIRECT payload");
+		             : body.size() != 2 || m_compute_indirect_base == 0)) {
+			return reader.Reject(packet.location, invalid);
+		}
+		const auto initiator = body.back();
+		const bool alternate = compute ? initiator == ThreadWave64Initiator || initiator == ThreadWave32Initiator
+		                               : initiator == GroupWave32Initiator;
+		if (initiator != GroupWave64Initiator && !alternate) {
+			return reader.Reject(packet.location, invalid);
 		}
 		auto dispatch = SnapshotComputeRegisters();
-		// A graphics wave32 packet carries the same deferred argument record.
-		// Keep the launch state for the later exact shader and producer checks.
-		if (body.back() == GroupWave32Initiator &&
+		// Both variants still use the deferred triplet. Preserve the initiator and
+		// register state so execution can distinguish thread counts from group counts.
+		if (alternate &&
 		    (!dispatch.program_guest_va || !dispatch.rsrc1 || !dispatch.rsrc2 || !dispatch.rsrc3 ||
 		     std::ranges::any_of(dispatch.thread_registers, [](auto value) { return value.value_or(0u) == 0u; }))) {
-			return reader.Reject(packet.location, "unsupported graphics DISPATCH_INDIRECT payload");
+			return reader.Reject(packet.location, invalid);
 		}
 		const auto address = compute ? DecodeAddress(body[0], body[1]) : m_compute_indirect_base + body[0];
 		constexpr auto bytes = sizeof(Pm4::DispatchIndirectCommand);
@@ -509,7 +542,7 @@ private:
 				                     address + offset);
 			}
 		}
-		return Append(packet, reader, IndirectCompute {std::move(dispatch), address, body.back()});
+		return Append(packet, reader, IndirectCompute {std::move(dispatch), address, initiator});
 	}
 
 	ComputeRegisters SnapshotComputeRegisters() const {
@@ -587,6 +620,8 @@ private:
 		    (control == 0x80000000u || control == 0u) && actions == GlobalShaderInvalidateActions && whole_cache;
 		// These graphics-queue ME invalidations also request no writeback.
 		const bool compute_invalidate = control == 0u && whole_cache && (actions == 0x20380u || actions == 0x81u);
+		const bool ace_upload_invalidate = m_engine == QueueEngine::Compute && control == 0u && whole_cache &&
+		                                   (actions == 0x300u || actions == 0x380u);
 		// ME color render-backend flush/invalidate for the measured full-resolution HDR allocation.
 		// The acquire covers this byte range without requesting a GCR GL2 writeback.
 		constexpr uint64_t HdrColorBytes = 0x1cc0000u;
@@ -599,7 +634,8 @@ private:
 		    (control == 0x80000000u &&
 		     (actions == 0x2c280u || actions == 0x9000u || actions == 0x20380u)) ||
 		    (control == 0x82000000u && actions == 0) || global_depth ||
-		    global_cb_db_destination || global_depth_destination || global_shader_invalidate || compute_invalidate;
+		    global_cb_db_destination || global_depth_destination || global_shader_invalidate || compute_invalidate ||
+		    ace_upload_invalidate;
 		if (!supported) {
 			return reader.RejectWithPayload(packet, "unsupported ACQUIRE_MEM cache actions");
 		}
@@ -894,6 +930,8 @@ bool HasCallback(const Operation& operation, const Callbacks& callbacks) {
 			    return callbacks.barrier && callbacks.flip;
 		    } else if constexpr (std::is_same_v<T, DmaCopy>) {
 			    return callbacks.dma_copy;
+		    } else if constexpr (std::is_same_v<T, WriteData>) {
+			    return callbacks.write_data;
 		    } else {
 			    return callbacks.wait_for_flip;
 		    }
@@ -978,6 +1016,10 @@ struct Executor {
 	Step operator()(const DmaCopy& copy) const {
 		return callbacks.dma_copy(callbacks.user, copy) ? Step::Complete : Step::Error;
 	}
+
+	Step operator()(const WriteData& write) const {
+		return callbacks.write_data(callbacks.user, write) ? Step::Complete : Step::Error;
+	}
 };
 
 } // namespace
@@ -1003,7 +1045,8 @@ static PlanResult PlanQueue(std::span<const uint32_t> commands, NeoPm4::ReadGues
 	    [&planner, acquired_rewinds](const Packet& packet, GuestReader& reader) {
 	        return planner.Visit(packet, reader, acquired_rewinds);
 	    },
-	    result.error, capture_rejected_buffer);
+	    result.error, capture_rejected_buffer,
+	    engine == QueueEngine::Compute ? NeoPm4::MaxAceDwords : NeoPm4::MaxDwords);
 	if ((outcome == WalkAction::Continue || outcome == WalkAction::Stop) &&
 	    planner.CheckWriteDestinations(result.error)) {
 		if (outcome == WalkAction::Continue) {

@@ -198,6 +198,10 @@ DescribeIndexedImageLoadTexture(const std::array<uint32_t, 8>& words);
 
 } // namespace NeoDrawResources
 
+[[nodiscard]] bool IsNeoRg32InstancedStripCapture(const NeoGraphics::FirstDraw& draw);
+void CaptureNeoRg32InstancedStripCandidate(const NeoQueue::Plan& plan, uint64_t submission_guest_va,
+                                          const NeoPm4::PacketLocation& location);
+
 // Snapshot checked CPU-visible inputs for the draws in a rejected queue plan.
 void CaptureRejectedNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_guest_va,
                              const NeoPm4::PacketLocation* rejected_draw = nullptr);
@@ -218,6 +222,13 @@ bool CaptureNeoCullCheckpointPointDraw(const NeoQueue::IndirectDraw& draw, uint6
                                        NeoQueue::SnapshotRange completed_list,
                                        std::span<const NeoQueue::SnapshotRange> intervening_writes,
                                        size_t* remaining_queue_bytes = nullptr);
+
+bool IsNeoIndirectDepthAtlasCapture(const NeoQueue::IndirectDraw& draw);
+bool CaptureNeoIndirectDepthAtlas(const NeoQueue::IndirectDraw& draw, uint64_t submission_guest_va,
+                                 const std::array<uint32_t, 4>& args, uint64_t cull_args_guest_va,
+                                 NeoQueue::SnapshotRange completed_list,
+                                 std::span<const NeoQueue::SnapshotRange> intervening_writes,
+                                 bool capture_attachments);
 
 // Capture the standalone argument snapshot and its disjoint mapped inputs.
 bool CaptureNeoWorldStandaloneDraw(const NeoQueue::IndirectDraw& draw, uint64_t submission_guest_va,

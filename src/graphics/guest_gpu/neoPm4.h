@@ -75,10 +75,11 @@ inline uint64_t DecodeAddress(uint32_t low, uint32_t high) {
 }
 
 inline constexpr size_t MaxDwords = 64 * 1024;
-inline constexpr size_t MaxResumedDwords = 4 * MaxDwords;
+// Captured graphics submissions can exceed five single-buffer budgets after REWIND.
+inline constexpr size_t MaxResumedDwords = 8 * MaxDwords;
+inline constexpr size_t MaxAceDwords = 8 * MaxDwords;
 inline constexpr size_t MaxRegisterDwords = 4 * MaxDwords;
 inline constexpr size_t MaxRefreshDwords = 4 * MaxDwords;
-inline constexpr size_t MaxRewindPauses = 64;
 
 struct RewindPause {
 	PacketLocation location;
@@ -285,9 +286,11 @@ WalkAction WalkBuffer(std::span<const uint32_t> commands, BufferCursor cursor,
 template <typename Visitor>
 [[nodiscard]] WalkAction Walk(std::span<const uint32_t> commands, ReadGuest read,
                               uint64_t root_guest_va, Visitor&& visitor,
-                              std::optional<Error>& error, bool capture_rejected_buffer = false) {
+
+                              std::optional<Error>& error, bool capture_rejected_buffer = false,
+                              size_t structural_limit = MaxDwords) {
 	error.reset();
-	GuestReader reader(read, error, commands.size(), MaxDwords, capture_rejected_buffer);
+	GuestReader reader(read, error, commands.size(), structural_limit, capture_rejected_buffer);
 	if (commands.size() > MaxDwords) {
 		return reader.Reject({root_guest_va, 0, commands[0]}, "root PM4 read budget exceeded");
 	}
@@ -364,6 +367,7 @@ public:
 			auto cursor = paused.buffers[i];
 			const uint64_t address = cursor.guest_va + cursor.next_dword * sizeof(uint32_t);
 			std::vector<uint32_t> words;
+			// Each resume charges at least the two DWORDs of its acquired packet.
 			if (!reader.CopyWords(rewind.location, address, cursor.full_dwords - cursor.next_dword,
 			                      words, m_refresh_dwords, MaxRefreshDwords,
 			                      "guest PM4 refresh budget exceeded")) {
@@ -395,12 +399,6 @@ private:
 	WalkAction Finish(WalkAction outcome, GuestReader& reader) {
 		m_structural_dwords = reader.m_used_dwords;
 		m_register_dwords = reader.m_register_dwords;
-		if (outcome == WalkAction::Pause && ++m_pauses > MaxRewindPauses) {
-			const auto rewind = *m_continuation.rewind;
-			m_continuation = {};
-			return reader.Reject(rewind.location, "guest PM4 REWIND pause limit exceeded",
-			                     rewind.control_guest_va);
-		}
 		return outcome;
 	}
 
@@ -409,7 +407,6 @@ private:
 	size_t               m_structural_dwords = 0;
 	size_t               m_register_dwords = 0;
 	size_t               m_refresh_dwords = 0;
-	size_t               m_pauses = 0;
 	bool                 m_started = false;
 	bool                 m_capture_rejected_buffer = false;
 };

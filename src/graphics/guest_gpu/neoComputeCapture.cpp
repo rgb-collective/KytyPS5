@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 namespace {
@@ -1357,6 +1358,10 @@ CapturedWrites CaptureVisibility(Capture& capture, const VisibilityCapture& prof
 	const auto textures = VisibilityDescriptor(root0, 0x10);
 	const auto objects = VisibilityDescriptor(root2, 0x590);
 	const auto feedback_table = VisibilityDescriptor(root2, 0x190);
+	const auto append_list = VisibilityDescriptor(root4, 0x20u);
+	const bool no_append_bfe7 = profile.hash == 0xbfe7e10794ccfb00ull &&
+	                            append_list.Stride() == 16u && append_list.NumRecords() == 0u &&
+	                            append_list.fields[3] == 0x5204u;
 	const bool completion_feedback = profile.hash == 0x70f062bd9332f288ull;
 	if (completion_feedback) {
 		const auto capture_table = [&](const char* name, const ShaderBufferResource& view,
@@ -1389,13 +1394,20 @@ CapturedWrites CaptureVisibility(Capture& capture, const VisibilityCapture& prof
 		const bool have_render = windows.Read(group, "nested render record",
 		                                      VisibilityWindow(arena, record[2], profile.render_bytes), render.data());
 		const bool unsplit = scene_read && have_render && scene[0x114u / 4u] == 0x160u;
+		const bool split_scene = no_append_bfe7 && scene_read && have_render &&
+		                         scene[0x114u / 4u] == 0x1a3u && record[0] != record[1] &&
+		                         render[0x7cu / 4u] == 0u;
+		std::array<uint32_t, 0x3ccu / 4> alternate_scene {};
+		const bool have_alternate = split_scene && windows.Read(
+		    group, "secondary nested scene record", VisibilityWindow(arena, record[1], sizeof(alternate_scene)),
+		    alternate_scene.data());
 		const bool has_feedback_rows = profile.hash == 0x292fe274938575f6ull ||
 		    (profile.hash == 0x2a1be7bc6e4ece70ull && record[3] == UINT32_MAX && record[4] == UINT32_MAX &&
 		     record[5] == UINT32_MAX && record[6] == UINT32_MAX);
 		const bool feedback_rows = has_feedback_rows && unsplit && record[0] == record[1] &&
 		                           record[0x50u / 4u] == 1u && render[0x68u / 4u] == 1u &&
 		                           render[0x78u / 4u] == 0u && render[0x7cu / 4u] == 2u;
-		const bool visibility_rows = unsplit &&
+		const bool visibility_rows = (unsplit || split_scene) &&
 		    (profile.hash == 0xbfe7e10794ccfb00ull || profile.hash == 0x2a1be7bc6e4ece70ull ||
 		     profile.hash == 0x9647d08d47d5232eull);
 		const auto row_endpoints = std::span(render).subspan(0x6cu / 4u, 4u);
@@ -1406,6 +1418,11 @@ CapturedWrites CaptureVisibility(Capture& capture, const VisibilityCapture& prof
 		if (visibility_rows || weighted_rows || (completion_feedback && unsplit)) {
 			const auto count = uint64_t {record[0x40u / 4u]};
 			const auto rows = uint64_t {record[0x50u / 4u]};
+			constexpr uint64_t CategoryCount = 4u;
+			const auto category_row_end = row_base + row_endpoints.back() +
+			                              (CategoryCount - 1u) * render[0x80u / 4u];
+			const auto writable_rows = split_scene && category_row_end <= 32u
+			                               ? std::max(rows, category_row_end) : rows;
 			if (visibility_rows && record[0x34u / 4u] != UINT32_MAX && count != 0u) {
 				windows.Read(group, "instance visibility mask",
 				             VisibilityWindow(arena, record[0x34u / 4u], ((count + 31u) / 32u) * 4u));
@@ -1434,15 +1451,16 @@ CapturedWrites CaptureVisibility(Capture& capture, const VisibilityCapture& prof
 					             VisibilityWindow(arena, record[0x4cu / 4u], rows * 12u));
 				}
 				windows.Read(group, "arena row counter preimage",
-				             VisibilityWindow(arena, record[0x24u / 4u], rows * 24u));
+				             VisibilityWindow(arena, record[0x24u / 4u], writable_rows * 24u));
 				windows.Read(group, "arena row aggregate preimage",
-				             VisibilityWindow(arena, record[0x58u / 4u], rows * 16u));
+				             VisibilityWindow(arena, record[0x58u / 4u], writable_rows * 16u));
 			}
 			for (const auto offset: {0xcu, 0x10u, 0x14u, 0x18u}) {
 				const auto base = record[offset / 4u];
 				if (base != UINT32_MAX && count != 0u) {
 					const auto name = fmt::format("arena group list +{:02x} preimage", offset);
-					windows.Read(group, name.c_str(), VisibilityWindow(arena, base, count * 4u));
+					const auto entries = split_scene && offset == 0xcu ? CategoryCount * count : count;
+					windows.Read(group, name.c_str(), VisibilityWindow(arena, base, entries * 4u));
 				}
 			}
 		}
@@ -1456,15 +1474,21 @@ CapturedWrites CaptureVisibility(Capture& capture, const VisibilityCapture& prof
 				             VisibilityWindow(arena, record[0x1cu / 4u], uint64_t {record[0x40u / 4u]} * 4u));
 			}
 		}
-		if (scene_read && profile.scene_bytes == sizeof(scene)) {
+		const auto capture_occlusion = [&](std::span<const uint32_t> row) {
 			for (const auto offset: {0x39cu, 0x3a0u}) {
-				const auto slot = scene[offset / 4];
+				const auto slot = row[offset / 4];
 				ShaderTextureResource texture {};
 				if (windows.Read(group, "candidate occlusion T#", VisibilityRecords(textures, slot, 1, 32),
 				                 texture.fields)) {
 					occlusion_views.try_emplace(slot, texture);
 				}
 			}
+		};
+		if (scene_read && profile.scene_bytes == sizeof(scene)) {
+			capture_occlusion(scene);
+		}
+		if (have_alternate) {
+			capture_occlusion(alternate_scene);
 		}
 		if (profile.rsrc1 == 0x402c024bu || profile.vertex_bytes == 16) {
 			std::array<uint32_t, 48u / 4> object {};
@@ -1611,7 +1635,7 @@ void CaptureIndirectCullDynamicJobs(Capture& capture, std::span<const IndirectCu
                                     uint32_t transform_base, const ShaderBufferResource& table,
                                     const ShaderBufferResource& arena,
                                     std::span<const PriorWrite> earlier, bool untracked_write,
-	                                bool capture_packed_jobs, bool capture_skinned_jobs) {
+	                                bool capture_packed_jobs, bool capture_skinned_jobs, bool plane_cull) {
 	struct Mesh {
 		ShaderBufferResource view;
 		uint32_t header;
@@ -1642,7 +1666,9 @@ void CaptureIndirectCullDynamicJobs(Capture& capture, std::span<const IndirectCu
 		const bool static_transform = (job[1] >> 30u) == 0u;
 		const bool measured_variant = capture_packed_jobs && job[2] == 0u && job[5] == 0u;
 		const bool packed_transform = measured_variant && visibility == 7u && job[1] >> 24u == 0xe0u;
-		const bool static_visibility = visibility == 7u || (measured_variant && visibility == 6u);
+		const bool directional = plane_cull && visibility == 0xbu && job[1] >> 24u == 0u &&
+		                         job[2] == 0u && job[5] == 0u;
+		const bool static_visibility = visibility == 7u || (measured_variant && visibility == 6u) || directional;
 		const bool skinned = capture_skinned_jobs && IsB266SkinnedJob(job);
 		if (!skinned && (!(packed_transform || (static_visibility && static_transform)) ||
 		                 (job[4] >> 30u) != 0u)) {
@@ -1774,7 +1800,7 @@ bool CaptureIndirectCullJobs(Capture& capture, std::array<uint32_t, 3> groups, b
                              const ShaderBufferResource& arena, const ShaderBufferResource& table,
                              std::span<const PriorWrite> earlier, bool untracked_write,
                              const std::optional<ShaderBufferResource>& packed_positions,
-                             bool stable_b266_inputs) {
+	                            bool stable_b266_inputs, bool plane_cull) {
 	constexpr uint32_t MaxCapturedGroups = 1024;
 	constexpr uint64_t JobBytes = sizeof(IndirectCullJob);
 	auto& log = capture.Manifest();
@@ -1805,7 +1831,7 @@ bool CaptureIndirectCullJobs(Capture& capture, std::array<uint32_t, 3> groups, b
 			const bool capture_skinned_jobs = stable_b266_inputs && !HasPriorVolumeWrite(jobs, earlier) &&
 			                                 std::ranges::any_of(decoded, IsB266SkinnedJob);
 			CaptureIndirectCullDynamicJobs(capture, decoded, offsets[1], table, arena, earlier,
-			                               untracked_write, capture_packed_jobs, capture_skinned_jobs);
+			                               untracked_write, capture_packed_jobs, capture_skinned_jobs, plane_cull);
 			return capture_skinned_jobs;
 		}
 		return false;
@@ -1862,7 +1888,7 @@ bool CaptureIndirectCullJobs(Capture& capture, std::array<uint32_t, 3> groups, b
 }
 
 CapturedWrites CaptureIndirectCull(Capture& capture, const NeoQueue::IndirectCompute& dispatch,
-                                   bool clustered, bool c5b4, std::span<const PriorWrite> earlier,
+                                   bool clustered, bool c5b4, bool plane_cull, std::span<const PriorWrite> earlier,
                                    bool untracked_write) {
 	constexpr size_t MaxListCaptureBytes = 0x40000u;
 	constexpr size_t MaxCountCaptureBytes = 0x8000u;
@@ -1877,7 +1903,7 @@ CapturedWrites CaptureIndirectCull(Capture& capture, const NeoQueue::IndirectCom
 	const std::array<std::optional<uint32_t>, 3> threads {clustered ? 128u : 64u, 1u, 1u};
 	if (dispatch.initiator != 0x41u || dispatch.rsrc1 != (clustered ? 0x402c0204u : 0x402c0145u) ||
 	    dispatch.rsrc2 != (clustered ? 0x00038090u : 0x0000008cu) || dispatch.rsrc3 != 0u ||
-	    dispatch.thread_registers != threads || dispatch.user_sgprs[4] != 0x20u ||
+	    dispatch.thread_registers != threads || dispatch.user_sgprs[4] != (plane_cull ? 0x18000020u : 0x20u) ||
 	    !dispatch.user_sgprs[5] || (clustered && (!dispatch.user_sgprs[6] || !dispatch.user_sgprs[7]))) {
 		log.Printf("indirect cull capture skipped, launch differs from the measured wave64 shape\n");
 		return {};
@@ -1914,10 +1940,11 @@ CapturedWrites CaptureIndirectCull(Capture& capture, const NeoQueue::IndirectCom
 		return described ? std::optional {range} : std::nullopt;
 	};
 	const auto scalar_view = VisibilityDescriptor(srt, 0x10u);
-	std::array<uint32_t, 0xf4u / sizeof(uint32_t)> parameters {};
+	std::array<uint32_t, 0x1c8u / sizeof(uint32_t)> parameters {};
+	const size_t parameter_bytes = plane_cull ? 0x1c8u : clustered ? 0xccu : 0xf4u;
 	bool have_parameters = false;
 	if (buffer_range("cull parameters", scalar_view, false)) {
-		const auto prefix = VisibilityWindow(scalar_view, 0u, clustered ? 0xccu : 0xf4u);
+		const auto prefix = VisibilityWindow(scalar_view, 0u, parameter_bytes);
 		have_parameters = CaptureTexture(capture, "cs-cull-parameters-before.bin",
 		                                 ValidRange(prefix) ? std::optional {prefix} : std::nullopt,
 		                                 earlier, untracked_write, parameters.data());
@@ -1983,7 +2010,7 @@ CapturedWrites CaptureIndirectCull(Capture& capture, const NeoQueue::IndirectCom
 				    args_range,
 				    MemoryRange {NeoPm4::DecodeAddress(*dispatch.user_sgprs[0], *dispatch.user_sgprs[1]), sizeof(global)},
 				    MemoryRange {NeoPm4::DecodeAddress(*dispatch.user_sgprs[2], *dispatch.user_sgprs[3]), sizeof(srt)},
-				    VisibilityWindow(scalar_view, 0u, 0xf4u),
+			    VisibilityWindow(scalar_view, 0u, parameter_bytes),
 				    VisibilityRecords(table, *dispatch.user_sgprs[5], 1u, sizeof(ShaderBufferResource)),
 				};
 				const bool stable_b266_inputs = !clustered && !untracked_write && dispatch.user_sgprs[5] == 1u &&
@@ -1993,7 +2020,7 @@ CapturedWrites CaptureIndirectCull(Capture& capture, const NeoQueue::IndirectCom
 				    });
 				const bool skinned = CaptureIndirectCullJobs(capture, args, clustered, scalar_view,
 				                                 std::span(parameters).first<3>(), *arena, table, earlier,
-				                                 untracked_write, packed_positions, stable_b266_inputs);
+			                                 untracked_write, packed_positions, stable_b266_inputs, plane_cull);
 				// Preserve the ordinary prefix artifact and capture the rest of the exact B266
 				// list allocation so any skinned job's possible list range has a preimage.
 				const auto list_view = VisibilityDescriptor(srt, 0x40u);
@@ -3911,6 +3938,8 @@ constexpr uint64_t PackedGridConcatenateHash = 0xf2ab48a8e26b6993ull;
 constexpr uint64_t PackedGridTailAddHash = 0xd8e7e2eb4c5bb9ddull;
 constexpr uint64_t PackedGridHalfDotHash = 0x3e13c38ccf5af7c5ull;
 constexpr uint64_t PackedGridD16CopyHash = 0x53874440d24c1d96ull;
+constexpr uint64_t PackedGridScalarCopyHash = 0xf6d95e7d226e6635ull;
+constexpr uint64_t PackedGridScalarAddHash = 0x79dd8c909946f56aull;
 constexpr uint32_t PackedGridScatterRows = 200u;
 constexpr uint32_t PackedGridScatterColumns = 3u;
 constexpr uint32_t PackedGridScatterMaxSourceRows = 32u;
@@ -3936,6 +3965,8 @@ constexpr std::array PackedGridCaptures {
     PackedGridCapture {PackedGridTailAddHash, 36, 0x402c0041u, 0x84u, 0, 2, 0x20u, 0xcu},
     PackedGridCapture {PackedGridHalfDotHash, 320, 0x402c00c2u, 0x84u, 0, 3, 0x30u, 0x20u},
     PackedGridCapture {PackedGridD16CopyHash, 32, 0x402c0040u, 0x84u, 0, 2, 0x20u, 0xcu},
+    PackedGridCapture {PackedGridScalarCopyHash, 132, 0x402c0081u, 0x84u, 0, 2, 0x20u, 0xcu},
+    PackedGridCapture {PackedGridScalarAddHash, 164, 0x402c0082u, 0x84u, 0, 2, 0x20u, 0xcu},
 };
 
 bool MatchesPackedGridRegisters(const PackedGridCapture& profile, const NeoQueue::DirectCompute& dispatch) {
@@ -4042,6 +4073,59 @@ std::optional<std::array<MemoryRange, 4>> PackedGridSuccessorRanges(
 	const auto is_view = [](const ShaderBufferResource& view, uint32_t stride, uint32_t flags) {
 		return view.Stride() == stride && view.fields[3] == flags;
 	};
+	if (hash == PackedGridHalfDotHash) {
+		const auto [dst, vector_base, matrix_base, reserved, enable, inner, rows, tile] = scalars;
+		const auto matrix = VisibilityDescriptor(srt, 0x20u);
+		const auto overlaps = [](MemoryRange a, MemoryRange b) {
+			return a.address < b.address + b.bytes && b.address < a.address + a.bytes;
+		};
+		const MemoryRange arena {first.Base48(), first.GetSize()};
+		const MemoryRange asset {matrix.Base48(), matrix.GetSize()};
+		const MemoryRange root {VolumeCaptureRoot(dispatch, 0), 0x38u};
+		const MemoryRange constants {NeoPm4::DecodeAddress(srt[12], srt[13]), 0x20u};
+		if (reserved != 0u || enable != 1u || tile != 0u || inner == 0u || inner > 128u || inner % 4u != 0u ||
+		    rows == 0u || rows > 1938u || x != (rows + 15u) / 16u || y != 1u ||
+		    dispatch.launch.initiator != 0x41u || dispatch.rsrc3 != 0u ||
+		    dispatch.thread_registers != std::array<std::optional<uint32_t>, 3> {256u, 1u, 1u} ||
+		    !is_view(first, 2u, R16Uint) || !is_view(second, 8u, Rgba16Uint) ||
+		    !is_view(matrix, 8u, Rgba16Uint) || first.NumRecords() != 0xc00000u ||
+		    second.NumRecords() != 0x300000u || matrix.NumRecords() != 0x90ceau ||
+		    first.Base48() != second.Base48() || ((arena.address | asset.address) & 7u) != 0u ||
+		    !ValidRange(arena) || !ValidRange(asset) || !ValidRange(root) || !ValidRange(constants) ||
+		    overlaps(arena, asset) || overlaps(root, arena) || overlaps(root, asset) ||
+		    overlaps(constants, root) || overlaps(constants, arena) || overlaps(constants, asset)) {
+			return std::nullopt;
+		}
+		const auto destination = VolumeBufferWindow(first, uint64_t {dst} * 16u, uint64_t {rows} * 2u);
+		const auto vector = VolumeBufferWindow(second, uint64_t {vector_base} * 16u, uint64_t {inner} * 2u);
+		const auto weights =
+		    VolumeBufferWindow(matrix, uint64_t {matrix_base} * 16u, uint64_t {rows} * inner * 2u);
+		if (!destination || !vector || !weights || overlaps(*destination, *vector)) {
+			return std::nullopt;
+		}
+		return std::array<MemoryRange, 4> {*destination, *vector, *weights};
+	}
+	if (hash == PackedGridScalarCopyHash || hash == PackedGridScalarAddHash) {
+		const auto [dst_half, src_half, count, unused0, unused1, unused2, unused3, unused4] = scalars;
+		if (x != 8u || y != 1u || count != 1938u || dispatch.launch.initiator != 0x41u || dispatch.rsrc3 != 0u ||
+		    dispatch.thread_registers != std::array<std::optional<uint32_t>, 3> {64u, 1u, 1u} ||
+		    !is_view(first, 2u, R16Uint) || first.NumRecords() != 0xc00000u ||
+		    !std::ranges::equal(first.fields, second.fields) ||
+		    uint64_t {src_half} + count > first.NumRecords() || uint64_t {dst_half} + count > second.NumRecords()) {
+			return std::nullopt;
+		}
+		const auto source = VisibilityRecords(first, src_half, count, 2u);
+		const auto destination = VisibilityRecords(second, dst_half, count, 2u);
+		if (!ValidRange(source) || !ValidRange(destination) ||
+		    ((source.address | destination.address) & 1u) != 0u ||
+		    (source.address < destination.address + destination.bytes &&
+		     destination.address < source.address + source.bytes)) {
+			return std::nullopt;
+		}
+		// Both programs address individual halves, including exactly two in the
+		// final thread. ScalarAdd reads the destination as well before its store.
+		return std::array<MemoryRange, 4> {source, destination};
+	}
 	if (hash == PackedGridTailAddHash) {
 		const auto [dst_half, src_half, active_halves, unused0, unused1, unused2, unused3, unused4] = scalars;
 		if (x != 1u || y != 1u || active_halves == 0u || active_halves > 256u ||
@@ -4190,9 +4274,14 @@ std::optional<std::array<MemoryRange, 4>> PackedGridLateRanges(
 	const auto [dst, src, table, rows, width, out_rows, out_width, split, mode] = scalars;
 	const bool permute = hash == PackedGridPermuteHash;
 	const auto groups = dispatch.launch.counts;
-	const bool scalar_permute = permute && groups == std::array {7u, 1u, 1u} &&
-	                            table == 0u && rows == 1u && width == 437u &&
-	                            out_rows == 437u && out_width == 1u;
+	const bool inline_scalar_permute = permute && groups == std::array {7u, 1u, 1u} &&
+	                                   table == 0u && rows == 1u && width == 437u &&
+	                                   out_rows == 437u && out_width == 1u;
+	const bool external_scalar_permute = permute && groups == std::array {242u, 1u, 1u} &&
+	                                     dispatch.launch.initiator == 0x41u && dispatch.rsrc3 == 0u &&
+	                                     std::array {dst, src, table, rows, width, out_rows, out_width} ==
+	                                         std::array {0u, 0u, 0x6eu, 1u, 0x3c66u, 0x3c66u, 1u};
+	const bool scalar_permute = inline_scalar_permute || external_scalar_permute;
 	const bool short_gather = groups == std::array {19u, 1u, 1u} && rows == 200u && out_rows == 1160u;
 	const bool long_gather = groups == std::array {21u, 1u, 1u} && rows == 1161u && out_rows == 1287u;
 	if (dispatch.thread_registers != std::array<std::optional<uint32_t>, 3> {64u, 1u, 1u} ||
@@ -4210,13 +4299,29 @@ std::optional<std::array<MemoryRange, 4>> PackedGridLateRanges(
 	const auto& arena = permute ? first : second;
 	const auto& asset = permute ? second : first;
 	const auto asset_records = asset.NumRecords();
-	const bool asset_extent = scalar_permute ? asset_records == 0x22aec0u || asset_records == 0x2433a8u
-	                                         : asset_records == 0x38d60u || asset_records == 0x38d80u;
+	const bool asset_extent = external_scalar_permute ? asset_records == 0x2433a8u :
+	                          inline_scalar_permute ? asset_records == 0x22aec0u || asset_records == 0x2433a8u :
+	                                                 asset_records == 0x38d60u || asset_records == 0x38d80u;
+	const bool external_output = long_gather || external_scalar_permute;
 	if (std::ranges::any_of(std::array {first, second, output}, [&](const auto& view) {
 		    return view.Stride() != 2u || view.fields[3] != R16Uint;
 	    }) || arena.NumRecords() != ArenaRecords || !asset_extent ||
-	    (long_gather ? output.NumRecords() != 0x82000u : !std::ranges::equal(arena.fields, output.fields))) {
+	    (external_output ? output.NumRecords() != 0x82000u : !std::ranges::equal(arena.fields, output.fields))) {
 		return std::nullopt;
+	}
+	if (external_scalar_permute) {
+		const std::array allocations {MemoryRange {arena.Base48(), arena.GetSize()},
+		                              MemoryRange {asset.Base48(), asset.GetSize()},
+		                              MemoryRange {output.Base48(), output.GetSize()}};
+		for (size_t i = 0; i < allocations.size(); ++i) {
+			const auto range = allocations[i];
+			if (!ValidRange(range) || std::ranges::any_of(std::span(allocations).first(i), [&](auto other) {
+				    return range.address < other.address + other.bytes &&
+				           other.address < range.address + range.bytes;
+			    })) {
+				return std::nullopt;
+			}
+		}
 	}
 	const auto source_bytes = scalar_permute ? uint64_t {width} * 2u : permute ? uint64_t {rows} * 6u : 6u;
 	const auto a = VolumeBufferWindow(first, uint64_t {src} * 16u, source_bytes);
@@ -4250,7 +4355,8 @@ CapturedWrites CapturePackedGrid(Capture& capture, const PackedGridCapture& prof
 	                              profile.hash == PackedGridAccumulateHash || profile.hash == PackedGridSmallProjectHash ||
 	                              profile.hash == PackedGridScalarProjectHash || profile.hash == PackedGridCopyHash ||
 	                              profile.hash == PackedGridRowCopyHash || profile.hash == PackedGridTailAddHash ||
-	                              scatter || late;
+	                              profile.hash == PackedGridHalfDotHash || profile.hash == PackedGridScalarCopyHash ||
+	                              profile.hash == PackedGridScalarAddHash || scatter || late;
 	std::optional<std::array<MemoryRange, 4>> scoped_ranges;
 	std::array<uint32_t, 8> values {};
 	std::array<uint32_t, 9> late_values {};
@@ -4279,7 +4385,7 @@ CapturedWrites CapturePackedGrid(Capture& capture, const PackedGridCapture& prof
 	bool checked_permute = false;
 	if (permute && scoped_ranges) {
 		const auto selectors = (*scoped_ranges)[1];
-		const auto rows = dispatch.launch.counts[0] == 7u ? late_values[4] : late_values[3];
+		const auto rows = late_values[6] == 1u ? late_values[4] : late_values[3];
 		std::vector<uint32_t> indices(selectors.bytes / sizeof(uint32_t));
 		checked_permute = !HasPriorVolumeWrite(selectors, earlier) &&
 		    CaptureTexture(capture, "packed-grid-buffer-0010-before.storage.bin", selectors, earlier, false, indices.data()) &&
@@ -5102,7 +5208,983 @@ struct PostWorldCaptureBudget {
 	bool sky = false;
 	bool downsample = false;
 	bool hdr_seed = false;
+	bool material_resolve = false;
+	size_t c91b_bytes = 12u * 1024u * 1024u;
 };
+
+constexpr uint32_t C91bRowBytes = 0xb0u;
+
+bool MatchC91bCapture(const GuestShaderProgram& program, const NeoQueue::DirectCompute& dispatch) {
+	const auto& user = dispatch.user_sgprs;
+	const auto first = user[6].value_or(256u);
+	const auto rows = user[7].value_or(0u);
+	return program.type == Prospero::ShaderBinaryType::kCs && program.hash == 0xc91bddd7692c344bull &&
+	       program.words.size() == 2188u && program.scratch_size_dwords == 0u &&
+	       dispatch.rsrc1 == 0x402c0187u && dispatch.rsrc2 == 0x94u && dispatch.rsrc3 == 0u &&
+	       dispatch.launch.initiator == 0x8041u && dispatch.launch.counts[0] >= 2u &&
+	       dispatch.launch.counts[0] <= 10u && dispatch.launch.counts[1] == 1u &&
+	       dispatch.launch.counts[2] == 1u &&
+	       dispatch.thread_registers == std::array<std::optional<uint32_t>, 3> {32u, 1u, 1u} &&
+	       std::ranges::all_of(dispatch.start, [](auto value) { return value.value_or(0u) == 0u; }) &&
+	       std::ranges::all_of(std::span(user).first(10u), [](auto value) { return value.has_value(); }) &&
+	       first < 256u && rows >= 1u && rows <= 3u && rows <= 256u - first && user[8] == 1u;
+}
+
+bool C91bLinearView(const ShaderBufferResource& view) {
+	return view.Type() == 0u && (view.fields[1] >> 30u) == 0u && !view.AddTid();
+}
+
+void CaptureC91b(Capture& capture, const NeoQueue::DirectCompute& dispatch,
+                 std::span<const PriorWrite> earlier, bool untracked_write, size_t& submission_budget) {
+	constexpr size_t MaxBytes = 512u * 1024u;
+	const auto limit = std::min({MaxBytes, capture.Remaining(), submission_budget});
+	auto budget = limit;
+	const auto global = VolumeCaptureRoot(dispatch, 0u);
+	const auto scene = VolumeCaptureRoot(dispatch, 2u);
+	const auto local = VolumeCaptureRoot(dispatch, 4u);
+	const auto first = *dispatch.user_sgprs[6];
+	const auto count = *dispatch.user_sgprs[7];
+	const auto scalar = *dispatch.user_sgprs[9];
+	auto& log = capture.Manifest();
+	log.Printf("C91B rows %u..%u scalar selector 0x%x. These are pre-submission snapshots; "
+	           "lane-dependent raw reads and writable ranges require the original GPU selectors.\n",
+	           first, first + count, scalar);
+	const auto read = [&](const char* name, std::optional<MemoryRange> range, void* out = nullptr) {
+		if (range && range->bytes > budget) {
+			log.Printf("%s exceeds the C91B branch snapshot budget\n", name);
+			return false;
+		}
+		if (!CaptureTexture(capture, name, range, earlier, untracked_write, out)) {
+			return false;
+		}
+		budget -= static_cast<size_t>(range->bytes);
+		submission_budget -= static_cast<size_t>(range->bytes);
+		return true;
+	};
+	const auto descriptor = [&](const char* name, uint64_t root, uint32_t offset, ShaderBufferResource& result) {
+		return read(name, MemoryRange {AddOffset(root, offset), sizeof(result.fields)}, result.fields) &&
+		       C91bLinearView(result);
+	};
+	const auto rows_window = [](const ShaderBufferResource& view, uint32_t index, uint32_t rows, uint32_t stride) {
+		const auto range = VisibilityRecords(view, index, rows, stride);
+		return ValidRange(range) ? std::optional {range} : std::nullopt;
+	};
+	const auto output_window = [&](const std::string& name, const ShaderBufferResource& view,
+	                               uint64_t first_record, uint64_t end_record, uint32_t min_stride) {
+		const auto stride = view.Stride();
+		if (!C91bLinearView(view) || stride < min_stride || first_record >= end_record ||
+		    end_record > view.NumRecords()) {
+			log.Printf("%s candidate record range is outside its V#\n", name.c_str());
+			return;
+		}
+		const auto range = VolumeBufferWindow(view, first_record * stride, (end_record - first_record) * stride);
+		if (range) {
+			LogAllocation(log, name.c_str(), *range, earlier, untracked_write, true);
+			read(name.c_str(), range);
+		}
+	};
+
+	ShaderBufferResource table {}, rows {}, metadata {}, palette {}, local_transforms {}, position {};
+	const bool have_table = descriptor("c91b-global-0020-table-vsharp.bin", global, 0x20u, table);
+	const bool have_rows = descriptor("c91b-scene-00e0-rows-vsharp.bin", scene, 0xe0u, rows);
+	const bool have_metadata = descriptor("c91b-scene-0170-metadata-vsharp.bin", scene, 0x170u, metadata);
+	const bool have_palette = descriptor("c91b-scene-0010-palette-vsharp.bin", scene, 0x10u, palette);
+	const bool have_local_transforms = descriptor("c91b-local-0020-transforms-vsharp.bin", local, 0x20u, local_transforms);
+	const bool have_position = descriptor("c91b-local-0080-position-vsharp.bin", local, 0x80u, position);
+
+	std::array<uint32_t, 2> child {};
+	if (read("c91b-local-0090-child-pointer.bin", MemoryRange {AddOffset(local, 0x90u), sizeof(child)}, child.data())) {
+		read("c91b-local-child-before.bin", MemoryRange {NeoPm4::DecodeAddress(child[0], child[1]), 16u});
+	}
+	if (have_metadata && scalar != 0xffffffffu) {
+		read("c91b-metadata-scalar-before.bin", VolumeBufferWindow(metadata, scalar & ~3u, 0x58u));
+	}
+	if (have_local_transforms && local_transforms.Stride() == 64u && local_transforms.GetSize() <= 0x10000u) {
+		read("c91b-local-transforms-before.bin", VolumeBufferWindow(local_transforms, 0u, local_transforms.GetSize()));
+	}
+	if (!have_rows) {
+		return;
+	}
+	std::array<std::array<uint32_t, C91bRowBytes / sizeof(uint32_t)>, 3> records {};
+	if (!read("c91b-row-table-before.bin", rows_window(rows, first, count, C91bRowBytes), records.data())) {
+		return;
+	}
+
+	const auto launched = dispatch.launch.counts[0] * 32u;
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto& row = records[i];
+		const auto name = fmt::format("c91b-row-{:04x}", first + i);
+		const auto start = row[0x40u / 4u];
+		const auto length = row[0x44u / 4u];
+		const auto mesh_slot = row[0x48u / 4u];
+		const auto packed = row[0x3cu / 4u];
+		const auto bias = row[0x4cu / 4u] & 0xffffffu;
+		log.Printf("%s launch interval [%u,+%u), mesh slot %u, packed slot %u scale %u, position bias %u\n",
+		           name.c_str(), start, length, mesh_slot, packed & 0xffffffu, packed >> 24u, bias);
+		if (length == 0u || start >= launched || length > UINT32_MAX - start) {
+			continue;
+		}
+		const auto active = std::min(length, launched - start);
+		const auto first_vertex = uint64_t {bias} + start;
+		const auto end_vertex = first_vertex + active;
+		if (have_position) {
+			output_window(name + "-position-before.bin", position, first_vertex, end_vertex, 12u);
+		}
+		if (!have_table) {
+			continue;
+		}
+		ShaderBufferResource mesh {};
+		if (read((name + "-mesh-vsharp.bin").c_str(), rows_window(table, mesh_slot, 1u, 16u), mesh.fields)) {
+			const auto base = mesh.Base48();
+			const auto stream = [&](const char* role, uint32_t slot, uint32_t width) {
+				const auto offset = row[slot];
+				const auto stride = row[slot + 1u];
+				const auto bytes = uint64_t {stride} * (active - 1u) + width;
+				if (stride <= 0x400u && bytes <= UINT32_MAX - offset) {
+					read((name + role).c_str(), MemoryRange {AddOffset(base, offset), bytes});
+				}
+			};
+			const auto joints_width = [](uint32_t stride) { return stride == 8u || stride == 16u ? stride : 4u; };
+			if (row[1] != 12u) {
+				read((name + "-mesh-0060-before.bin").c_str(), MemoryRange {AddOffset(base, 0x60u), 28u});
+			}
+			stream("-mesh-positions-before.bin", 0u, row[1] == 12u ? 12u : 8u);
+			stream("-mesh-normals-before.bin", 2u, 4u);
+			if (row[5] != 0u) {
+				stream("-mesh-tangents-before.bin", 4u, 4u);
+			}
+			if (row[7] != 0u) {
+				stream("-mesh-primary-joints-before.bin", 6u, joints_width(row[7]));
+				stream("-mesh-primary-weights-before.bin", 8u, 4u);
+				if (row[11] != 0u) {
+					stream("-mesh-secondary-joints-before.bin", 10u, joints_width(row[11]));
+					stream("-mesh-secondary-weights-before.bin", 12u, 4u);
+				}
+			}
+		}
+		ShaderBufferResource packed_output {};
+		const auto scale = packed >> 24u;
+		if (read((name + "-packed-output-vsharp.bin").c_str(),
+		         rows_window(table, packed & 0xffffffu, 1u, 16u), packed_output.fields)) {
+			const auto last_index = (end_vertex - 1u) * scale;
+			output_window(name + "-packed-output-before.bin", packed_output, first_vertex * scale,
+			              last_index + (scale > 1u ? 2u : 1u), 1u);
+		}
+	}
+	if (have_palette && palette.Stride() == 48u) {
+		std::set<uint32_t> captured_bases;
+		const auto capture_palette = [&](uint32_t base, std::string_view role) {
+			if (base >= palette.NumRecords() || !captured_bases.insert(base).second) return;
+			const auto name = fmt::format("c91b-palette-{:x}-{}-before.bin", base, role);
+			const auto candidates = std::min(0x1000u, palette.NumRecords() - base);
+			read(name.c_str(), rows_window(palette, base, candidates, 48u));
+		};
+		for (uint32_t i = 0; i < count; ++i) {
+			const auto& row = records[i];
+			if (row[7] == 0u || row[0x44u / 4u] == 0u || row[0x40u / 4u] >= launched) continue;
+			capture_palette(row[0x38u / 4u], "candidate");
+			const auto previous = std::bit_cast<float>(row[0xacu / 4u]);
+			if ((row[0x3cu / 4u] >> 24u) > 1u && previous >= 0.0f &&
+			    static_cast<double>(previous) < palette.NumRecords()) {
+				capture_palette(static_cast<uint32_t>(previous), "previous-candidate");
+			}
+		}
+	}
+	log.Printf("C91B captured %zu bytes under the submission budget; dynamic vertex, palette and output "
+	           "ownership remains unresolved.\n", limit - budget);
+}
+
+constexpr size_t AceBvhMetadataWords = 0x118u / sizeof(uint32_t);
+constexpr size_t AceBvhBoundsBytes = 24u;
+constexpr size_t AceBvhCallerWords = 152u;
+constexpr uint64_t AceBvhCallerHash = 0xb87fee08df1e7705ull;
+constexpr uint32_t MaxAceBvhCaptureTriangles = 0x69c2u;
+constexpr size_t AceBvhGeometryBytes = 0x78u;
+constexpr uint32_t MaxAceBvhGeometryRecords = 25u;
+constexpr size_t AceBvhIndexCodeBytes = 0x154u;
+constexpr size_t AceBvhPositionCodeBytes = 0xd8u;
+
+bool IsAceBvhCaller(const GuestShaderProgram& program) {
+	return program.type == Prospero::ShaderBinaryType::kCs && program.hash == AceBvhCallerHash &&
+	       program.words.size() == AceBvhCallerWords && program.scratch_size_dwords == 0u &&
+	       XXH3_64bits(program.words.data(), AceBvhCallerWords * sizeof(uint32_t)) == AceBvhCallerHash;
+}
+
+bool MatchAceBvhEmptyPrefix(const GuestShaderProgram& program, const NeoQueue::DirectCompute& dispatch) {
+	constexpr std::array<uint32_t, 4> Empty {0xbf810000u, 0u, 0u, 0u};
+	return program.type == Prospero::ShaderBinaryType::kCs && program.hash == 0x92aa3241e64cd3c4ull &&
+	       program.scratch_size_dwords == 0u && std::ranges::equal(program.words, Empty) &&
+	       dispatch.rsrc1 == 0x402c0040u && dispatch.rsrc2 == 0x10u && dispatch.rsrc3 == 0u &&
+	       dispatch.launch.initiator == 0x41u && dispatch.launch.counts == std::array {1u, 1u, 1u} &&
+	       dispatch.thread_registers == std::array<std::optional<uint32_t>, 3> {1u, 1u, 1u} &&
+	       std::ranges::all_of(dispatch.start, [](auto value) { return value.value_or(0u) == 0u; });
+}
+
+std::optional<MemoryRange> MatchAceBvhBuild(const NeoQueue::DirectCompute& dispatch) {
+	const auto& user = dispatch.user_sgprs;
+	const auto count = user[14].value_or(0u);
+	constexpr std::array<std::optional<uint32_t>, 3> Threads {64u, 1u, 1u};
+	if (!dispatch.program_guest_va || dispatch.rsrc1 != 0x402c0287u || dispatch.rsrc2 != 0x809eu ||
+	    dispatch.rsrc3 != 0u || dispatch.launch.initiator != 0x41u ||
+	    dispatch.thread_registers != Threads || count == 0u || count > 0xffffu ||
+	    dispatch.launch.counts != std::array {(count + 63u) / 64u, 1u, 1u} ||
+	    !std::ranges::all_of(dispatch.start, [](auto value) { return value.value_or(0u) == 0u; }) ||
+	    !std::ranges::all_of(std::span(user).first(15u), [](auto value) { return value.has_value(); }) ||
+	    user[12].value_or(MaxAceBvhGeometryRecords) >= MaxAceBvhGeometryRecords || user[13] != 64u) {
+		return std::nullopt;
+	}
+	const ShaderBufferResource metadata {{*user[0], *user[1], *user[2], *user[3]}};
+	const MemoryRange range {metadata.Base48(), AceBvhMetadataWords * sizeof(uint32_t)};
+	if (!C91bLinearView(metadata) || metadata.Stride() != 24u || metadata.NumRecords() != 1u ||
+	    metadata.fields[3] != 0x5204u || (range.address & 7u) != 0u || !ValidRange(range)) {
+		return std::nullopt;
+	}
+	return range;
+}
+
+std::optional<MemoryRange> MatchAceBvhGeometry(const NeoQueue::DirectCompute& dispatch,
+                                             const NeoQueue::WriteData& metadata) {
+	constexpr std::array Bounds {0x7f800000u, 0x7f800000u, 0x7f800000u,
+	                             0xff800000u, 0xff800000u, 0xff800000u};
+	const auto words = std::span(metadata.words);
+	const auto count = dispatch.user_sgprs[14].value_or(0u);
+	if (metadata.control != 0x00100200u || words.size() != AceBvhMetadataWords ||
+	    !std::ranges::equal(words.first(Bounds.size()), Bounds) ||
+	    count == 0u || count > words[0x80u / 4u] || words[0x84u / 4u] != words[0x80u / 4u]) {
+		return std::nullopt;
+	}
+	const auto view = VisibilityDescriptor(words, 0xb0u);
+	const auto row = dispatch.user_sgprs[12].value_or(MaxAceBvhGeometryRecords);
+	if (view.Type() != 0u || view.NumRecords() > MaxAceBvhGeometryRecords ||
+	    row >= view.NumRecords() || view.fields[3] != 0x5204u) {
+		return std::nullopt;
+	}
+	const auto range = VisibilityRecords(view, 0u, view.NumRecords(), AceBvhGeometryBytes);
+	const auto row_offset = uint64_t {row} * AceBvhGeometryBytes;
+	if (!ValidRange(range) || (range.address & 7u) != 0u ||
+	    VolumeCaptureRoot(dispatch, 6u) != AddOffset(range.address, row_offset + 8u) ||
+	    VolumeCaptureRoot(dispatch, 10u) != AddOffset(range.address, row_offset + 16u)) {
+		return std::nullopt;
+	}
+	return range;
+}
+
+void CaptureAceBvhMesh(Capture& capture, std::span<const uint32_t> geometry_row, uint32_t triangle_count,
+                       std::span<const PriorWrite> earlier, bool c91b_prefix) {
+	auto& log = capture.Manifest();
+	log.Printf("B87F mesh data is CPU-visible backing at rejection. %s\n",
+	           c91b_prefix ? "C91B precedes the builder and may modify the packed positions before it."
+	                       : "Any preceding GPU effects remain unretired.");
+	const auto index_base = NeoPm4::DecodeAddress(geometry_row[2], geometry_row[3]);
+	const auto packed_base = NeoPm4::DecodeAddress(geometry_row[4], geometry_row[5]);
+	std::array<uint32_t, 2> header {};
+	const bool index_header = (index_base & 3u) == 0u &&
+	    CaptureTexture(capture, "bvh-index-header-before.bin", MemoryRange {index_base, sizeof(header)},
+	                   earlier, true, header.data());
+	if ((packed_base & 3u) == 0u) {
+		CaptureTexture(capture, "bvh-packed-header-before.bin", MemoryRange {AddOffset(packed_base, 0x60u), 0x1cu},
+		               earlier, true);
+	}
+	const auto cluster_count = header[0] & 0x1ffffu;
+	if (!index_header || !ValidRange({packed_base, 1u}) || (packed_base & 3u) != 0u ||
+	    cluster_count == 0u || triangle_count == 0u || triangle_count > MaxAceBvhCaptureTriangles ||
+	    triangle_count > header[1]) {
+		log.Printf("B87F index/position windows outside the checked diagnostic bounds\n");
+		return;
+	}
+	const auto triangle_start = 12u + 16u * uint64_t {cluster_count};
+	const auto vertex_start = triangle_start + 4u * uint64_t {header[1]};
+	if (vertex_start >= 0x80000000ull) {
+		log.Printf("B87F vertex table outside the original masked byte aperture\n");
+		return;
+	}
+	std::vector<uint32_t> triangles(triangle_count);
+	if (!CaptureTexture(capture, "bvh-index-triangles-before.bin",
+	                    MemoryRange {AddOffset(index_base, triangle_start), triangle_count * sizeof(uint32_t)},
+	                    earlier, true, triangles.data())) {
+		return;
+	}
+
+	VisibilityWindows windows(capture, earlier, true, 768u * 1024u);
+	std::map<uint32_t, std::optional<std::array<uint32_t, 2>>> clusters;
+	std::set<uint64_t> vertex_offsets;
+	size_t skipped_triangles = 0;
+	size_t outside_vertex_aperture = 0;
+	for (const auto triangle: triangles) {
+		const auto cluster = triangle >> 21u;
+		if (cluster >= cluster_count) {
+			++skipped_triangles;
+			continue;
+		}
+		auto [entry, inserted] = clusters.try_emplace(cluster);
+		if (inserted) {
+			std::array<uint32_t, 2> control {};
+			if (windows.Read(cluster, "bvh index cluster",
+			                 {AddOffset(index_base, 12u + 16u * uint64_t {cluster}), sizeof(control)},
+			                 control.data())) {
+				entry->second = control;
+			}
+		}
+		if (!entry->second) {
+			++skipped_triangles;
+			continue;
+		}
+		const auto [counts, offsets] = *entry->second;
+		const auto first = (offsets & 0xffffu) | ((counts << 2u) & 0x10000u);
+		for (const auto shift: {0u, 7u, 14u}) {
+			const auto selector = (triangle >> shift) & 0x7fu;
+			const auto offset = vertex_start + 2u * uint64_t {first + selector};
+			// The callee masks bit 31 and rounds down before its full DWORD read.
+			if (offset < 0x80000000ull) {
+				vertex_offsets.insert(offset);
+			} else {
+				++outside_vertex_aperture;
+			}
+		}
+	}
+
+	std::set<uint32_t> packed_indices;
+	size_t missing_vertices = 0;
+	for (auto vertex = vertex_offsets.begin(); vertex != vertex_offsets.end();) {
+		const auto word_base = *vertex & ~uint64_t {3};
+		auto word_end = word_base + 4u;
+		auto end = std::next(vertex);
+		while (end != vertex_offsets.end() && (*end & ~uint64_t {3}) <= word_end) {
+			word_end = (*end & ~uint64_t {3}) + 4u;
+			++end;
+		}
+		std::vector<uint32_t> words((word_end - word_base) / sizeof(uint32_t));
+		if (windows.Read(0u, "bvh vertex indices",
+		                 {AddOffset(index_base, word_base), word_end - word_base}, words.data())) {
+			for (auto index = vertex; index != end; ++index) {
+				const auto word = words[(*index - word_base) / sizeof(uint32_t)];
+				packed_indices.insert((word >> ((*index & 2u) * 8u)) & 0xffffu);
+			}
+		} else {
+			missing_vertices += std::distance(vertex, end);
+		}
+		vertex = end;
+	}
+
+	size_t missing_positions = 0;
+	for (auto vertex = packed_indices.begin(); vertex != packed_indices.end();) {
+		auto end = std::next(vertex);
+		while (end != packed_indices.end() && *end == *std::prev(end) + 1u) {
+			++end;
+		}
+		const auto count = static_cast<uint64_t>(*std::prev(end) - *vertex) + 1u;
+		const MemoryRange range {AddOffset(packed_base, 0x80u + 8u * uint64_t {*vertex}), 8u * count};
+		if (!windows.Read(0u, "bvh packed positions", range)) {
+			missing_positions += count;
+		}
+		vertex = end;
+	}
+	windows.Save("bvh-mesh-windows-before.bin");
+	log.Printf("B87F captured %u triangle words, examined %zu clusters and %zu packed indices; "
+	           "%zu skipped triangles, %zu indices outside the aperture, %zu unavailable vertex indices, "
+	           "%zu unavailable positions.\n",
+	           triangle_count, clusters.size(), packed_indices.size(), skipped_triangles,
+	           outside_vertex_aperture, missing_vertices, missing_positions);
+}
+
+std::optional<MemoryRange> MatchAceBvhMorton(const NeoQueue::DirectCompute& dispatch,
+                                            const NeoQueue::DirectCompute& bounds,
+                                            const NeoQueue::WriteData& metadata, uint32_t first) {
+	const auto& user = dispatch.user_sgprs;
+	const auto count = user[13].value_or(0u);
+	constexpr uint32_t RecordBytes = 16u;
+	if (!dispatch.program_guest_va || dispatch.rsrc1 != 0x402c0288u || dispatch.rsrc2 != 0x9cu ||
+	    dispatch.rsrc3 != 0u || dispatch.launch.initiator != 0x41u ||
+	    dispatch.launch.counts != bounds.launch.counts || dispatch.thread_registers != bounds.thread_registers ||
+	    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; }) ||
+	    !std::ranges::equal(std::span(user).first<8>(), std::span(bounds.user_sgprs).subspan<4, 8>()) ||
+	    !user[8] || !user[9] || *user[9] > 0xffffu ||
+	    NeoPm4::DecodeAddress(*user[8], *user[9]) != metadata.destination ||
+	    user[10] != 64u || user[11] != bounds.user_sgprs[12] || user[12] != first ||
+	    count == 0u || user[13] != bounds.user_sgprs[14] || metadata.words.size() != AceBvhMetadataWords ||
+	    uint64_t {first} + count > metadata.words[0x80u / 4u] || metadata.words[0xacu / 4u] > 0xffffu) {
+		return std::nullopt;
+	}
+	// D53E builds its V# from work+0xa8, a 16-byte stride, and the work count at +0x80.
+	const auto base = NeoPm4::DecodeAddress(metadata.words[0xa8u / 4u], metadata.words[0xacu / 4u]);
+	const MemoryRange output {AddOffset(base, uint64_t {first} * RecordBytes),
+	                          uint64_t {count} * RecordBytes};
+	return (output.address & 3u) == 0u && ValidRange(output) ? std::optional {output} : std::nullopt;
+}
+
+void CaptureAceBvhMorton(const std::filesystem::path& folder,
+                        const NeoQueue::OrderedOperation& first_bounds,
+                        std::span<const NeoQueue::OrderedOperation> following,
+                        const NeoQueue::OrderedOperation& work_upload,
+                        std::span<const PriorWrite> earlier) {
+	constexpr size_t MortonDwords = 280u;
+	constexpr uint64_t MortonHash = 0xd53e1aa139f3cbe3ull;
+	const auto& bounds = std::get<NeoQueue::DirectCompute>(first_bounds.value);
+	const auto& metadata = std::get<NeoQueue::WriteData>(work_upload.value);
+	const MemoryRange work {metadata.destination, metadata.Bytes()};
+	const auto capacity = metadata.words[0x80u / 4u];
+	uint32_t first = 0;
+	for (const auto& operation: std::span(&work_upload + 1, &first_bounds)) {
+		const auto* prior = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+		const auto range = prior && prior->program_guest_va == bounds.program_guest_va ? MatchAceBvhBuild(*prior)
+		                                                                              : std::nullopt;
+		if (range && range->address == work.address) {
+			const auto count = *prior->user_sgprs[14];
+			if (count > capacity - first) {
+				return;
+			}
+			first += count;
+		}
+	}
+	std::vector<PriorWrite> writes(earlier.begin(), earlier.end());
+	writes.push_back({{work.address, AceBvhBoundsBytes}, first_bounds.location});
+	size_t index = 0;
+	for (; index < following.size(); ++index) {
+		const auto& operation = following[index];
+		if (const auto* write = std::get_if<NeoQueue::WriteData>(&operation.value)) {
+			const PriorWrite pending {{write->destination, write->Bytes()}, operation.location};
+			if (HasPriorVolumeWrite(work, std::span(&pending, 1u))) {
+				return;
+			}
+			writes.push_back(pending);
+			continue;
+		}
+		const auto* dispatch = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+		if (!dispatch || dispatch->program_guest_va != bounds.program_guest_va) {
+			break;
+		}
+		const auto range = MatchAceBvhBuild(*dispatch);
+		if (!range) {
+			return;
+		}
+		writes.push_back({{range->address, AceBvhBoundsBytes}, operation.location});
+	}
+	if (following.size() - index < 3u) {
+		return;
+	}
+	const auto sequence = following.subspan(index);
+	const auto* event = std::get_if<NeoQueue::Barrier>(&sequence[0].value);
+	const auto* acquire = std::get_if<NeoQueue::Barrier>(&sequence[1].value);
+	const auto* first_morton = std::get_if<NeoQueue::DirectCompute>(&sequence[2].value);
+	if (!event || event->kind != NeoQueue::BarrierKind::Event || event->control != 0x407u ||
+	    event->actions != 0u || event->address != 0u || event->size != 0u ||
+	    !acquire || acquire->kind != NeoQueue::BarrierKind::AcquireMemory || acquire->control != 0u ||
+	    acquire->actions != 0x380u || acquire->address != 0u || acquire->size != 0u ||
+	    !first_morton || !first_morton->program_guest_va ||
+	    HasPriorVolumeWrite({*first_morton->program_guest_va, MortonDwords * sizeof(uint32_t)}, writes)) {
+		return;
+	}
+	const auto program = ShaderCopyGuestProgram(*first_morton->program_guest_va, MortonDwords);
+	if (!program || program->type != Prospero::ShaderBinaryType::kCs || program->scratch_size_dwords != 0u ||
+	    program->hash != MortonHash || program->words.size() != MortonDwords ||
+	    XXH3_64bits(program->words.data(), MortonDwords * sizeof(uint32_t)) != MortonHash) {
+		return;
+	}
+
+	// Other D53E slices can precede this work record after the shared fence.
+	const NeoQueue::DirectCompute* dispatch = nullptr;
+	const NeoQueue::OrderedOperation* consumer = nullptr;
+	std::optional<MemoryRange> output;
+	uint32_t covered = 0;
+	for (const auto& operation: sequence.subspan(2u)) {
+		const auto* candidate = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+		if (!candidate || operation.location.header != 0xc0031500u ||
+		    candidate->program_guest_va != first_morton->program_guest_va ||
+		    candidate->rsrc1 != first_morton->rsrc1 || candidate->rsrc2 != first_morton->rsrc2 ||
+		    candidate->rsrc3 != first_morton->rsrc3 ||
+		    candidate->launch.initiator != first_morton->launch.initiator ||
+		    candidate->thread_registers != first_morton->thread_registers) {
+			return;
+		}
+		if (VolumeCaptureRoot(*candidate, 8u) == work.address) {
+			if (candidate->user_sgprs[12] != covered) {
+				return;
+			}
+			if (covered == first) {
+				output = MatchAceBvhMorton(*candidate, bounds, metadata, first);
+				dispatch = candidate;
+				consumer = &operation;
+				break;
+			}
+			const auto count = candidate->user_sgprs[13].value_or(0u);
+			if (count == 0u || count > first - covered) {
+				return;
+			}
+			covered += count;
+		}
+	}
+	if (!output) {
+		return;
+	}
+	size_t budget = 1024u * 1024u + 4096u;
+	VolumeBackingFiles unused_backing;
+	Capture capture(folder / "d53e-successor", budget, unused_backing);
+	if (!capture.IsOpen()) {
+		return;
+	}
+	auto& log = capture.Manifest();
+	const auto& location = consumer->location;
+	log.Printf("ACE BVH D53E at 0x%" PRIx64 "+DWORD 0x%zx groups %u/%u/%u initiator 0x%08x, "
+	           "after acquire 0x%" PRIx64 "+DWORD 0x%zx. Pre-submission diagnostics.\n",
+	           location.buffer_guest_va, location.dword_offset, dispatch->launch.counts[0],
+	           dispatch->launch.counts[1], dispatch->launch.counts[2], dispatch->launch.initiator,
+	           sequence[1].location.buffer_guest_va, sequence[1].location.dword_offset);
+	LogComputeRegisters(log, *dispatch);
+	log.Printf("Work upload 0x%" PRIx64 "+DWORD 0x%zx. B87F retired bounds are unproven.\n",
+	           work_upload.location.buffer_guest_va, work_upload.location.dword_offset);
+	log.Printf("Matched Morton slice starts at work record %u.\n", first);
+	capture.Save("CS_d53e1aa139f3cbe3.bin", *dispatch->program_guest_va, std::as_bytes(std::span(program->words)));
+	capture.Save("d53e-work-inline-write.bin", work.address, std::as_bytes(std::span(metadata.words)));
+	CaptureTexture(capture, "d53e-output-before.storage.bin", output, writes, true);
+}
+
+struct AceBvhCaptureCandidate {
+	const NeoQueue::OrderedOperation* operation;
+	const NeoQueue::OrderedOperation* work;
+	const NeoQueue::OrderedOperation* header;
+	MemoryRange geometry;
+	size_t earlier_count;
+	uint32_t triangles;
+};
+
+std::optional<MemoryRange> MatchAceBvhLeafCapture(const NeoQueue::DirectCompute& dispatch) {
+	constexpr std::array<std::optional<uint32_t>, 3> Threads {64u, 1u, 1u};
+	const auto& user = dispatch.user_sgprs;
+	const auto count = dispatch.launch.counts[0];
+	if (!dispatch.program_guest_va || dispatch.rsrc1 != 0x402c0306u || dispatch.rsrc2 != 0xa0u ||
+	    dispatch.rsrc3 != 0u || dispatch.launch.initiator != 0x61u || dispatch.thread_registers != Threads ||
+	    !std::ranges::all_of(dispatch.start, [](auto value) { return value.value_or(0u) == 0u; }) ||
+	    !std::ranges::all_of(std::span(user).first(16u), [](auto value) { return value.has_value(); }) ||
+	    count == 0u || count > 16272u || dispatch.launch.counts != std::array {count, 1u, 1u} ||
+	    user[12] != user[14] || user[13] != 0u || (*user[15] & 0x40000000u) != 0u) {
+		return std::nullopt;
+	}
+	for (const auto slot: {1u, 3u, 5u, 7u, 9u, 11u}) {
+		if (*user[slot] > 0xffffu) {
+			return std::nullopt;
+		}
+	}
+	const MemoryRange work {VolumeCaptureRoot(dispatch, 0u), AceBvhMetadataWords * sizeof(uint32_t)};
+	return ValidRange(work) && (work.address & 3u) == 0u ? std::optional {work} : std::nullopt;
+}
+
+bool CaptureAceBvhLeaf(const std::filesystem::path& folder, const NeoQueue::OrderedOperation& operation,
+                       const NeoQueue::OrderedOperation& upload, std::span<const PriorWrite> earlier,
+                       bool c91b_prefix) {
+	constexpr uint64_t Hash = 0xa2c2ef490b824ac3ull;
+	constexpr size_t Dwords = 160u;
+	const auto& dispatch = std::get<NeoQueue::DirectCompute>(operation.value);
+	const auto& meta = std::get<NeoQueue::WriteData>(upload.value);
+	const auto& user = dispatch.user_sgprs;
+	const auto count = dispatch.launch.counts[0];
+	const auto first = *user[12];
+	const auto mode = *user[15];
+	const auto object = mode & 0x3fffffffu;
+	if (operation.location.header != 0xc0031500u ||
+	    operation.location.buffer_guest_va != upload.location.buffer_guest_va ||
+	    meta.control != 0x00100200u || meta.words.size() != AceBvhMetadataWords ||
+	    HasPriorVolumeWrite({*dispatch.program_guest_va, Dwords * sizeof(uint32_t)}, earlier)) {
+		return false;
+	}
+	const auto words = std::span(meta.words);
+	const auto leaves = words[0x80u / 4u];
+	if (leaves < 2u || leaves > 41615u || uint64_t {first} + count > leaves ||
+	    words[0x84u / 4u] != leaves || words[0x7cu / 4u] != leaves - 1u) {
+		return false;
+	}
+	const auto geometry_view = VisibilityDescriptor(words, 0xb0u);
+	const auto position_view = VisibilityDescriptor(words, 0xc0u);
+	const auto object_view = VisibilityDescriptor(words, 0xe0u);
+	if (geometry_view.Type() != 0u || geometry_view.fields[3] != 0x5204u ||
+	    geometry_view.NumRecords() > 18u || object >= geometry_view.NumRecords() ||
+	    geometry_view.Stride() != AceBvhGeometryBytes ||
+	    position_view.NumRecords() != leaves || position_view.Stride() != 64u || position_view.fields[3] != 0x5204u ||
+	    object_view.NumRecords() != leaves || object_view.Stride() != 4u || object_view.fields[3] != 0x5204u) {
+		return false;
+	}
+	const auto geometry = VisibilityRecords(geometry_view, object, 1u, AceBvhGeometryBytes);
+	const auto positions = VisibilityRecords(position_view, first, count, 64u);
+	const auto ids = VisibilityRecords(object_view, first, count, 4u);
+	if (!ValidRange(geometry) || !ValidRange(positions) || !ValidRange(ids) ||
+	    VolumeCaptureRoot(dispatch, 10u) != geometry.address ||
+	    VolumeCaptureRoot(dispatch, 4u) != AddOffset(geometry.address, 8u) ||
+	    VolumeCaptureRoot(dispatch, 8u) != AddOffset(geometry.address, 16u)) {
+		return false;
+	}
+	const auto code = ShaderCopyGuestProgram(*dispatch.program_guest_va, Dwords);
+	if (!code || code->type != Prospero::ShaderBinaryType::kCs || code->hash != Hash ||
+	    code->words.size() != Dwords || code->scratch_size_dwords != 0u ||
+	    XXH3_64bits(code->words.data(), Dwords * sizeof(uint32_t)) != Hash) {
+		return false;
+	}
+	size_t budget = 1024u * 1024u;
+	VolumeBackingFiles unused_backing;
+	Capture capture(folder, budget, unused_backing);
+	if (!capture.IsOpen()) {
+		return false;
+	}
+	auto& log = capture.Manifest();
+	log.Printf("ACE BVH A2C2 at 0x%" PRIx64 "+DWORD 0x%zx. CPU-visible pre-submission data. "
+	           "Inline work upload at +DWORD 0x%zx. Ordered producer retirement is unverified.\n",
+	           operation.location.buffer_guest_va, operation.location.dword_offset, upload.location.dword_offset);
+	LogComputeRegisters(log, dispatch);
+	capture.Save("CS_a2c2ef490b824ac3.bin", *dispatch.program_guest_va, std::as_bytes(std::span(code->words)));
+	capture.Save("a2c2-work-inline-write.bin", meta.destination, std::as_bytes(words));
+	log.Printf("C0 preimage VA 0x%" PRIx64 " bytes %" PRIu64 " and E0 preimage VA 0x%" PRIx64
+	           " bytes %" PRIu64 " need ordered snapshots. C0 writes row+0..35 and row+60..63.\n",
+	           positions.address, positions.bytes, ids.address, ids.bytes);
+	if ((mode & 0x80000000u) != 0u) {
+		const auto remap = NeoPm4::DecodeAddress(words[0x40u / 4u], words[0x44u / 4u]);
+		const auto link = NeoPm4::DecodeAddress(words[0xa0u / 4u], words[0xa4u / 4u]);
+		log.Printf("F961 remap VA 0x%" PRIx64 " bytes %u and triggered A0 links "
+		           "in pool VA 0x%" PRIx64 " bytes %u need ordered snapshots.\n",
+		           AddOffset(remap, uint64_t {first} * 4u), count * 4u, link, leaves * 8u);
+	}
+	std::array<uint32_t, AceBvhGeometryBytes / sizeof(uint32_t)> row {};
+	std::array<std::byte, AceBvhIndexCodeBytes> index {};
+	std::array<std::byte, AceBvhPositionCodeBytes> vertex {};
+	const bool have_geometry =
+	    CaptureTexture(capture, "a2c2-geometry-row-before.bin", geometry, earlier, true, row.data());
+	const bool have_index = CaptureTexture(capture, "a2c2-index-callable-before.bin",
+	    MemoryRange {VolumeCaptureRoot(dispatch, 2u), index.size()}, earlier, true, index.data());
+	const bool have_vertex = CaptureTexture(capture, "a2c2-vertex-callable-before.bin",
+	    MemoryRange {VolumeCaptureRoot(dispatch, 6u), vertex.size()}, earlier, true, vertex.data());
+	const auto index_hash = have_index ? XXH3_64bits(index.data(), index.size()) : 0u;
+	const auto vertex_hash = have_vertex ? XXH3_64bits(vertex.data(), vertex.size()) : 0u;
+	if (have_geometry && (index_hash == 0x2bc3d7e763aa7977ull || index_hash == 0x05b634f9f634e476ull) &&
+	    vertex_hash == 0x3cb72988c872c290ull) {
+		CaptureAceBvhMesh(capture, row, count, earlier, c91b_prefix);
+	}
+	return true;
+}
+
+std::optional<MemoryRange> MatchAceBvhNodeBoundsCapture(const NeoQueue::DirectCompute& dispatch) {
+	constexpr std::array<std::optional<uint32_t>, 3> Threads {64u, 1u, 1u};
+	constexpr std::array<std::optional<uint32_t>, 13> UserTail {
+	    0u, 0x40000u, 0u, 0x5204u, 0u, 0x180000u, 0u, 0x5204u, 0u, 0x80000u, 0u, 0x5204u, 0u};
+	const auto count = dispatch.launch.counts[0];
+	if (!dispatch.program_guest_va || dispatch.launch.counts != std::array {count, 1u, 1u} ||
+	    count < 2u || count > 41615u || dispatch.launch.initiator != 0x61u || dispatch.rsrc1 != 0x402c0144u ||
+	    dispatch.rsrc2 != 0x9eu || dispatch.rsrc3 != 0u || dispatch.thread_registers != Threads ||
+	    !dispatch.user_sgprs[0] || !dispatch.user_sgprs[1] || *dispatch.user_sgprs[1] > 0xffffu ||
+	    !std::ranges::equal(std::span(dispatch.user_sgprs).subspan<2, UserTail.size()>(), UserTail) ||
+	    !std::ranges::all_of(dispatch.start, [](auto value) { return value.value_or(0u) == 0u; })) {
+		return std::nullopt;
+	}
+	const MemoryRange work {VolumeCaptureRoot(dispatch, 0u), AceBvhMetadataWords * sizeof(uint32_t)};
+	return ValidRange(work) && (work.address & 7u) == 0u ? std::optional {work} : std::nullopt;
+}
+
+bool CaptureAceBvhNodeBounds(const std::filesystem::path& folder, const NeoQueue::OrderedOperation& operation,
+                             const NeoQueue::OrderedOperation& upload, std::span<const PriorWrite> earlier) {
+	constexpr uint64_t Hash = 0x6b9b828b7839bce1ull;
+	constexpr size_t Dwords = 320u;
+	const auto& dispatch = std::get<NeoQueue::DirectCompute>(operation.value);
+	const auto& meta = std::get<NeoQueue::WriteData>(upload.value);
+	const auto count = dispatch.launch.counts[0];
+	const auto internal = count - 1u;
+	if (operation.location.header != 0xc0031500u ||
+	    operation.location.buffer_guest_va != upload.location.buffer_guest_va ||
+	    meta.control != 0x00100200u || meta.words.size() != AceBvhMetadataWords ||
+	    HasPriorVolumeWrite({*dispatch.program_guest_va, Dwords * sizeof(uint32_t)}, earlier)) {
+		return false;
+	}
+	const auto words = std::span(meta.words);
+	const auto address = [&](size_t offset) {
+		const auto high = words[offset / 4u + 1u];
+		return high <= 0xffffu ? NeoPm4::DecodeAddress(words[offset / 4u], high) : uint64_t {0u};
+	};
+	const auto positions = VisibilityDescriptor(words, 0xc0u);
+	if (words[0x78u / 4u] != 16u * (count + 2u) || words[0x7cu / 4u] != internal ||
+	    words[0x80u / 4u] != count || words[0x84u / 4u] != count || positions.Type() != 0u ||
+	    positions.Stride() != 64u || positions.NumRecords() != count || positions.fields[3] != 0x5204u) {
+		return false;
+	}
+	const auto root = address(0x18u);
+	const std::array ranges {
+	    MemoryRange {meta.destination, meta.Bytes()},
+	    MemoryRange {address(0x50u), 12u * internal},
+	    MemoryRange {address(0x58u), 64u * internal},
+	    MemoryRange {address(0x60u), 4u * (count + internal)},
+	    MemoryRange {address(0xa0u), 8u * count},
+	    VisibilityRecords(positions, 0u, count, 64u),
+	    MemoryRange {root ? AddOffset(root, 0x98u) : 0u, 24u},
+	};
+	for (size_t i = 0; i < ranges.size(); ++i) {
+		const auto& range = ranges[i];
+		if (!ValidRange(range) || std::ranges::any_of(std::span(ranges).first(i), [&](const auto& other) {
+			    return range.address < other.address + other.bytes && other.address < range.address + range.bytes;
+		    })) {
+			return false;
+		}
+	}
+	const auto code = ShaderCopyGuestProgram(*dispatch.program_guest_va, Dwords);
+	if (!code || code->type != Prospero::ShaderBinaryType::kCs || code->hash != Hash ||
+	    code->words.size() != Dwords || code->scratch_size_dwords != 0u ||
+	    XXH3_64bits(code->words.data(), Dwords * sizeof(uint32_t)) != Hash) {
+		return false;
+	}
+	size_t budget = 4096u;
+	VolumeBackingFiles unused_backing;
+	Capture capture(folder, budget, unused_backing);
+	if (!capture.IsOpen()) {
+		return false;
+	}
+	auto& log = capture.Manifest();
+	log.Printf("ACE BVH 6B9B at 0x%" PRIx64 "+DWORD 0x%zx uses inline work upload +DWORD 0x%zx. "
+	           "Ordered producer retirement is unverified.\n",
+	           operation.location.buffer_guest_va, operation.location.dword_offset, upload.location.dword_offset);
+	LogComputeRegisters(log, dispatch);
+	capture.Save("CS_6b9b828b7839bce1.bin", *dispatch.program_guest_va, std::as_bytes(std::span(code->words)));
+	capture.Save("6b9b-work-inline-write.bin", meta.destination, std::as_bytes(words));
+	constexpr std::array labels {"work header after B87F", "F961 children and mutable arrival words",
+	    "mutable 64-byte internal nodes", "F961 parent table and root sentinel", "A2C2 sorted leaf links",
+	    "A2C2 triangle position rows", "root bounds output"};
+	for (size_t i = 0; i < ranges.size(); ++i) {
+		const auto& range = ranges[i];
+		log.Printf("%s VA 0x%" PRIx64 " bytes %" PRIu64 " deferred until ordered compute retirement.\n",
+		           labels[i], range.address, range.bytes);
+	}
+	return true;
+}
+
+void CaptureAceBvhCandidate(const std::filesystem::path& folder, const AceBvhCaptureCandidate& candidate,
+                            std::span<const NeoQueue::OrderedOperation> following,
+                            std::span<const PriorWrite> earlier, bool c91b_prefix) {
+	const auto& location = candidate.operation->location;
+	const auto* dispatch = &std::get<NeoQueue::DirectCompute>(candidate.operation->value);
+	size_t budget = 1024u * 1024u;
+	VolumeBackingFiles unused_backing;
+	const auto builder_folder =
+	    folder / fmt::format("{:012x}-{:04x}", location.buffer_guest_va, location.dword_offset);
+	Capture capture(builder_folder, budget, unused_backing);
+	if (!capture.IsOpen()) {
+		return;
+	}
+	auto& log = capture.Manifest();
+	log.Printf("ACE BVH candidate at 0x%" PRIx64 "+DWORD 0x%zx groups %u/%u/%u initiator 0x%08x. "
+	           "Pre-submission diagnostics; this queue was not executed by the capture.\n",
+	           location.buffer_guest_va, location.dword_offset, dispatch->launch.counts[0],
+	           dispatch->launch.counts[1], dispatch->launch.counts[2], dispatch->launch.initiator);
+	const auto builder = CaptureComputeProgram(capture, *dispatch);
+	if (!builder || !IsAceBvhCaller(*builder)) {
+		log.Printf("Candidate has no checked B87F caller snapshot\n");
+		return;
+	}
+
+	const auto& metadata = std::get<NeoQueue::WriteData>(candidate.work->value);
+	const auto& header = std::get<NeoQueue::WriteData>(candidate.header->value);
+	log.Printf("Planned work upload at 0x%" PRIx64 "+DWORD 0x%zx, header at 0x%" PRIx64 "+DWORD 0x%zx. "
+	           "Saved upload payloads are from PM4 and retirement remains unverified.\n",
+	           candidate.work->location.buffer_guest_va, candidate.work->location.dword_offset,
+	           candidate.header->location.buffer_guest_va, candidate.header->location.dword_offset);
+	capture.Save("bvh-work-inline-write.bin", metadata.destination, std::as_bytes(std::span(metadata.words)));
+	capture.Save("bvh-header-inline-write.bin", header.destination, std::as_bytes(std::span(header.words)));
+	CaptureAceBvhMorton(builder_folder, *candidate.operation, following, *candidate.work, earlier);
+	std::array<uint32_t, MaxAceBvhGeometryRecords * AceBvhGeometryBytes / sizeof(uint32_t)> geometry_words {};
+	const bool have_geometry =
+	    CaptureTexture(capture, "bvh-geometry-record-before.bin", candidate.geometry, earlier, true, geometry_words.data());
+	// B87F calls these two guest code addresses via s_swappc_b64. Their
+	// measured spacing bounds diagnostic prefixes and does not prove a return.
+	constexpr uint64_t CallableSpacing = 0x800u;
+	constexpr uint64_t ShortPrefix = 0x80u;
+	const auto first_callable = VolumeCaptureRoot(*dispatch, 4u);
+	const auto second_callable = VolumeCaptureRoot(*dispatch, 8u);
+	const auto distance = second_callable > first_callable ? second_callable - first_callable : 0u;
+	const auto code_bytes = distance == CallableSpacing || distance == CallableSpacing / 2u ? distance : ShortPrefix;
+	std::array<uint64_t, 2> callable_hashes {};
+	for (const auto slot: {4u, 8u}) {
+		const auto name = fmt::format("bvh-callable-s{}-before.prefix.bin", slot);
+		const auto address = VolumeCaptureRoot(*dispatch, slot);
+		std::array<std::byte, CallableSpacing> code {};
+		if (CaptureTexture(capture, name.c_str(), MemoryRange {address, code_bytes}, earlier, true, code.data())) {
+			const auto measured = slot == 4u ? AceBvhIndexCodeBytes : AceBvhPositionCodeBytes;
+			if (code_bytes >= measured) {
+				callable_hashes[slot == 4u ? 0u : 1u] = XXH3_64bits(code.data(), measured);
+			}
+		} else if (code_bytes > ShortPrefix) {
+			CaptureTexture(capture, name.c_str(), MemoryRange {address, ShortPrefix}, earlier, true);
+		}
+	}
+	// Both original index callables differ in winding order and reach the
+	// same storage. Any other code remains a prefix-only diagnostic.
+	const bool index_known = callable_hashes[0] == 0x2bc3d7e763aa7977ull ||
+	                         callable_hashes[0] == 0x05b634f9f634e476ull;
+	if (have_geometry && index_known && callable_hashes[1] == 0x3cb72988c872c290ull) {
+		const auto row = *dispatch->user_sgprs[12];
+		constexpr auto RowWords = AceBvhGeometryBytes / sizeof(uint32_t);
+		CaptureAceBvhMesh(capture, std::span(geometry_words).subspan(row * RowWords, RowWords),
+		                  *dispatch->user_sgprs[14], earlier, c91b_prefix);
+	} else {
+		log.Printf("B87F mesh capture needs the measured complete index and position callables\n");
+	}
+}
+
+void CaptureAceBvhBuilds(const NeoQueue::Plan& plan, const std::filesystem::path& folder) {
+	// Empty dispatches can fill the regular detail budget. The bounded scan also covers
+	// the later D53E band in the same captured parent.
+	constexpr size_t MaxOperations = 4096u;
+	const auto operations = std::span(plan.operations).first(std::min(MaxOperations, plan.operations.size()));
+	const auto first = std::ranges::find_if(operations, [](const auto& operation) {
+		return std::holds_alternative<NeoQueue::DirectCompute>(operation.value) ||
+		       std::holds_alternative<NeoQueue::IndirectCompute>(operation.value);
+	});
+	if (first == operations.end()) {
+		return;
+	}
+	const auto* initial = std::get_if<NeoQueue::DirectCompute>(&first->value);
+	if (!initial || !initial->program_guest_va ||
+	    (initial->rsrc1 != 0x402c0187u && initial->rsrc1 != 0x402c0040u)) {
+		return;
+	}
+	const auto program = ShaderCopyGuestProgram(*initial->program_guest_va, 16u * 1024u);
+	if (!program || (!MatchC91bCapture(*program, *initial) && !MatchAceBvhEmptyPrefix(*program, *initial))) {
+		return;
+	}
+	const bool c91b_prefix = MatchC91bCapture(*program, *initial);
+
+	std::vector<PriorWrite> earlier;
+	std::vector<const NeoQueue::OrderedOperation*> inline_writes;
+	const auto inline_writer = [&](MemoryRange range, bool work) -> const NeoQueue::OrderedOperation* {
+		const auto found = std::find_if(earlier.rbegin(), earlier.rend(), [&](const PriorWrite& entry) {
+			// Previously identified B87F launches update only the first six bounds of
+			// this work record. Its remaining inline controls still identify geometry.
+			if (work && entry.location.Opcode() == 0x15u && entry.range.address == range.address &&
+			    entry.range.bytes == AceBvhBoundsBytes) {
+				return false;
+			}
+			return ValidRange(entry.range) && range.address < entry.range.address + entry.range.bytes &&
+			       entry.range.address < range.address + range.bytes;
+		});
+		if (found == earlier.rend() || found->range.address != range.address || found->range.bytes != range.bytes) {
+			return nullptr;
+		}
+		const auto writer = std::find_if(inline_writes.rbegin(), inline_writes.rend(), [&](const auto* entry) {
+			return entry->location.buffer_guest_va == found->location.buffer_guest_va &&
+			       entry->location.dword_offset == found->location.dword_offset;
+		});
+		return writer == inline_writes.rend() ? nullptr : *writer;
+	};
+
+	std::map<uint64_t, bool> callers;
+	std::optional<AceBvhCaptureCandidate> first_builder;
+	std::optional<AceBvhCaptureCandidate> largest;
+	std::array<bool, 2> leaf_captured {};
+	std::array<uint32_t, 2> large_leaf_captures {};
+	const NeoQueue::OrderedOperation* remapped_leaf_upload = nullptr;
+	bool node_bounds_captured = false;
+	for (const auto& operation: operations) {
+		if (const auto* write = std::get_if<NeoQueue::WriteData>(&operation.value)) {
+			inline_writes.push_back(&operation);
+			earlier.push_back({{write->destination, write->Bytes()}, operation.location});
+			continue;
+		}
+		if (const auto* copy = std::get_if<NeoQueue::DmaCopy>(&operation.value)) {
+			earlier.push_back({{copy->destination, copy->bytes}, operation.location});
+			continue;
+		}
+		if (const auto* release = std::get_if<NeoQueue::Release>(&operation.value)) {
+			if (release->data != NeoQueue::ReleaseData::None) {
+				const auto bytes = release->data == NeoQueue::ReleaseData::Immediate32 ? 4u : 8u;
+				earlier.push_back({{release->barrier.address, bytes}, operation.location});
+			}
+			continue;
+		}
+		const auto* dispatch = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+		if (const auto leaf = dispatch ? MatchAceBvhLeafCapture(*dispatch) : std::nullopt) {
+			const auto mode = *dispatch->user_sgprs[15] >> 31u;
+			if (!leaf_captured[mode]) {
+				if (const auto* upload = inline_writer(*leaf, true)) {
+					const auto name = mode == 0u ? "ace-bvh-a2c2-direct" : "ace-bvh-a2c2-remapped";
+					leaf_captured[mode] = CaptureAceBvhLeaf(folder / name, operation, *upload, earlier, c91b_prefix);
+					if (mode == 1u && leaf_captured[mode]) {
+						remapped_leaf_upload = upload;
+					}
+				}
+			}
+			if (dispatch->launch.counts[0] > 10870u && large_leaf_captures[mode] < 2u) {
+				if (const auto* upload = inline_writer(*leaf, true)) {
+					const auto name = fmt::format("ace-bvh-a2c2-large-{}-{:04x}", mode,
+					                              operation.location.dword_offset);
+					large_leaf_captures[mode] += CaptureAceBvhLeaf(folder / name, operation, *upload, earlier,
+					                                               c91b_prefix);
+				}
+			}
+		}
+		if (dispatch && remapped_leaf_upload && !node_bounds_captured) {
+			if (const auto work = MatchAceBvhNodeBoundsCapture(*dispatch);
+			    work && inline_writer(*work, true) == remapped_leaf_upload) {
+				const auto prior = std::span(operations).first(static_cast<size_t>(&operation - operations.data()));
+				if (prior.size() >= 2u) {
+					const auto fence = prior.last<2>();
+					const auto* event = std::get_if<NeoQueue::Barrier>(&fence[0].value);
+					const auto* acquire = std::get_if<NeoQueue::Barrier>(&fence[1].value);
+					if (event && acquire && fence[0].location.buffer_guest_va == operation.location.buffer_guest_va &&
+					    fence[1].location.buffer_guest_va == operation.location.buffer_guest_va &&
+					    fence[0].location.header == 0xc0004600u && event->kind == NeoQueue::BarrierKind::Event &&
+					    event->control == 0x407u && event->actions == 0u && event->address == 0u && event->size == 0u &&
+					    fence[1].location.header == 0xc0065800u && acquire->kind == NeoQueue::BarrierKind::AcquireMemory &&
+					    acquire->control == 0u && acquire->actions == 0x300u && acquire->address == 0u && acquire->size == 0u) {
+						node_bounds_captured = CaptureAceBvhNodeBounds(
+						    folder / "ace-bvh-6b9b-node-bounds", operation, *remapped_leaf_upload, earlier);
+					}
+				}
+			}
+		}
+		const auto work = dispatch ? MatchAceBvhBuild(*dispatch) : std::nullopt;
+		if (!work || HasPriorVolumeWrite({*dispatch->program_guest_va, AceBvhCallerWords * sizeof(uint32_t)}, earlier)) {
+			continue;
+		}
+		auto [caller, inserted] = callers.try_emplace(*dispatch->program_guest_va, false);
+		if (inserted) {
+			const auto shader = ShaderCopyGuestProgram(caller->first, AceBvhCallerWords);
+			caller->second = shader && IsAceBvhCaller(*shader);
+		}
+		if (!caller->second) {
+			continue;
+		}
+		const auto earlier_count = earlier.size();
+		const auto* work_op = inline_writer(*work, true);
+		earlier.push_back({{work->address, AceBvhBoundsBytes}, operation.location});
+		const auto triangles = *dispatch->user_sgprs[14];
+		if (triangles > MaxAceBvhCaptureTriangles || (largest && triangles <= largest->triangles)) {
+			continue;
+		}
+		const auto* metadata = work_op ? std::get_if<NeoQueue::WriteData>(&work_op->value) : nullptr;
+		const auto geometry = metadata ? MatchAceBvhGeometry(*dispatch, *metadata) : std::nullopt;
+		if (!geometry || work_op->location.buffer_guest_va != operation.location.buffer_guest_va) {
+			continue;
+		}
+		const MemoryRange header {NeoPm4::DecodeAddress(metadata->words[6], metadata->words[7]), 0x100u};
+		const auto* header_op = ValidRange(header) ? inline_writer(header, false) : nullptr;
+		const auto* header_write = header_op ? std::get_if<NeoQueue::WriteData>(&header_op->value) : nullptr;
+		if (!header_write || header_op >= work_op ||
+		    header_op->location.buffer_guest_va != work_op->location.buffer_guest_va ||
+		    header_write->control != 0x00000200u ||
+		    header_write->words.size() != header.bytes / sizeof(uint32_t) ||
+		    header_write->words[0] != 0x5f525350u || header_write->words[1] != 0x4c485642u ||
+		    header_write->words[0x68u / 4u] != metadata->words[0x80u / 4u] ||
+		    header_write->words[0x6cu / 4u] != geometry->bytes / AceBvhGeometryBytes) {
+			continue;
+		}
+		largest = AceBvhCaptureCandidate {&operation, work_op, header_op, *geometry, earlier_count, triangles};
+		if (!first_builder) {
+			first_builder = largest;
+		}
+	}
+
+	const auto capture = [&](const char* name, const AceBvhCaptureCandidate& candidate) {
+		const auto index = static_cast<size_t>(candidate.operation - operations.data());
+		CaptureAceBvhCandidate(folder / name, candidate, operations.subspan(index + 1u),
+		                       std::span(earlier).first(candidate.earlier_count), c91b_prefix);
+	};
+	if (first_builder) {
+		capture("ace-bvh-first", *first_builder);
+		if (largest->operation != first_builder->operation) {
+			capture("ace-bvh-largest", *largest);
+		}
+	}
+}
 
 enum class PostWorldOperation { Sky, Downsample };
 
@@ -5297,6 +6379,141 @@ CapturedWrites CapturePostWorldComposition(Capture& capture, PostWorldOperation 
 	return outputs;
 }
 
+bool MatchWorldMaterialResolve(const GuestShaderProgram& program, const NeoQueue::DirectCompute& dispatch) {
+	return program.type == Prospero::ShaderBinaryType::kCs && program.hash == 0x0115bb77aafe15afull &&
+	       program.words.size() == 208u && program.scratch_size_dwords == 0u &&
+	       dispatch.launch.counts == std::array {320u, 180u, 1u} && dispatch.launch.initiator == 0x41u &&
+	       dispatch.thread_registers == std::array<std::optional<uint32_t>, 3> {8u, 8u, 1u} &&
+	       dispatch.rsrc1 == 0x402c0205u && dispatch.rsrc2 == 0x98au && dispatch.rsrc3 == 0u &&
+	       std::ranges::all_of(dispatch.start, [](auto value) { return value.value_or(0u) == 0u; });
+}
+
+CapturedWrites CaptureWorldMaterialResolve(Capture& capture, const NeoQueue::DirectCompute& dispatch,
+                                           std::span<const PriorWrite> earlier, bool untracked_write,
+                                           size_t& budget) {
+	auto& log = capture.Manifest();
+	const auto local = VolumeCaptureRoot(dispatch, 2u);
+	const auto scene = VolumeCaptureRoot(dispatch, 0u);
+	const auto save = [&](const std::string& role, std::optional<MemoryRange> range, void* out = nullptr) {
+		const auto name = fmt::format("0115-{}.bin", role);
+		if (range && HasPriorVolumeWrite(*range, earlier)) {
+			LogAllocation(log, name.c_str(), *range, earlier, untracked_write, false);
+			log.Printf("%s requires the preceding writer to retire before capturing\n", name.c_str());
+			return false;
+		}
+		return CaptureTexture(capture, name.c_str(), range, earlier, untracked_write, out, &budget);
+	};
+	std::array<uint32_t, 0xd8u / sizeof(uint32_t)> root {};
+	if (!save("local-srt-before", MemoryRange {local, sizeof(root)}, root.data())) {
+		return {};
+	}
+	ShaderBufferResource constants {}, state {};
+	std::ranges::copy(std::span(root).first(4u), constants.fields);
+	save("local-0000-constants-before", VolumeBufferWindow(constants, 0u, 0x28u));
+	save("local-004c-constants-before", VolumeBufferWindow(constants, 0x4cu, 8u));
+	if (save("scene-0320-vsharp", MemoryRange {AddOffset(scene, 0x320u), sizeof(state)}, state.fields)) {
+		for (const auto offset: {0x160u, 0x1f8u, 0x218u, 0x224u}) {
+			save(fmt::format("scene-0320-{:04x}-before", offset), VolumeBufferWindow(state, offset, 4u));
+		}
+	}
+	const auto child_low = root[0xd0u / 4u];
+	const auto child_high = root[0xd4u / 4u];
+	if ((child_low & 3u) == 0u && child_high <= 0xffffu) {
+		save("local-00d0-00c0-before", MemoryRange {AddOffset(NeoPm4::DecodeAddress(child_low, child_high), 0xc0u), 8u});
+	}
+
+	CapturedWrites outputs;
+	unsigned output_planes = 0u;
+	const auto save_backing = [&](const std::string& role, MemoryRange range) {
+		for (uint64_t offset = 0u; offset < range.bytes; offset += MaxTextureBytes) {
+			const auto bytes = std::min<uint64_t>(range.bytes - offset, MaxTextureBytes);
+			const auto name = offset == 0u && bytes == range.bytes ? fmt::format("{}-before.storage", role)
+			                  : fmt::format("{}-part-{:08x}-before.storage", role, offset);
+			if (!save(name, MemoryRange {range.address + offset, bytes})) {
+				break;
+			}
+		}
+	};
+	for (const auto offset: {0x10u, 0x30u, 0x50u, 0x70u, 0x90u, 0xb0u, 0x670u}) {
+		const bool scene_view = offset == 0x670u;
+		const bool writable = !scene_view && offset >= 0x50u;
+		const auto role = fmt::format("{}-{:04x}", scene_view ? "scene" : "local", offset);
+		ShaderTextureResource view {};
+		if (!save(role + "-tsharp", MemoryRange {AddOffset(scene_view ? scene : local, offset), sizeof(view)}, view.fields)) {
+			continue;
+		}
+		LogTexture(log, role.c_str(), view, writable);
+		const auto range = PipelineImageAllocation(view, 16u * 1024u * 1024u);
+		LogAllocation(log, role.c_str(), range.value_or(MemoryRange {}), earlier, untracked_write, writable);
+		if (!range) {
+			continue;
+		}
+		save_backing(role, *range);
+		const bool has_metadata = view.MetaAddr() != 0u || view.MetaCompress() || view.WriteCompress();
+		const auto metadata = has_metadata ? (view.TileMode() == Prospero::TileMode::kDepth ? DepthReductionMetadata(view)
+		                                                   : PipelineMetadataAllocation(view)) : std::nullopt;
+		if (metadata) {
+			save_backing(role + "-metadata", *metadata);
+		}
+		if (writable) {
+			outputs.Append(*range);
+			if (metadata) {
+				outputs.Append(*metadata);
+			}
+			output_planes += !has_metadata || metadata.has_value();
+		}
+	}
+	outputs.fully_described = output_planes == 4u;
+	return outputs;
+}
+
+bool MatchBoundedImageClear(const GuestShaderProgram& program, const NeoQueue::DirectCompute& dispatch) {
+	return program.type == Prospero::ShaderBinaryType::kCs && program.hash == 0x271139a9a60b7524ull &&
+	       program.words.size() == 24u && program.scratch_size_dwords == 0u &&
+	       dispatch.launch.counts == std::array {32u, 32u, 1u} && dispatch.launch.initiator == 0x41u &&
+	       dispatch.thread_registers == std::array<std::optional<uint32_t>, 3> {8u, 8u, 1u} &&
+	       dispatch.rsrc1 == 0x402c0041u && dispatch.rsrc2 == 0x98cu && dispatch.rsrc3 == 0u &&
+	       std::ranges::all_of(dispatch.start, [](auto value) { return value.value_or(0u) == 0u; });
+}
+
+CapturedWrites CaptureBoundedImageClear(Capture& capture, const NeoQueue::DirectCompute& dispatch,
+                                         std::span<const PriorWrite> earlier, bool untracked_write) {
+	auto& log = capture.Manifest();
+	const auto local = VolumeCaptureRoot(dispatch, 4u);
+	std::array<uint32_t, 10> root {};
+	const MemoryRange root_range {local, sizeof(root)};
+	if (!CaptureTexture(capture, "2711-local-srt-before.bin", root_range, earlier, untracked_write, root.data()) ||
+	    HasPriorVolumeWrite(root_range, earlier)) {
+		return {};
+	}
+	if ((root[8] & 3u) == 0u && root[9] <= 0xffffu) {
+		const auto child = NeoPm4::DecodeAddress(root[8], root[9]);
+		CaptureTexture(capture, "2711-clear-edge-before.bin", MemoryRange {AddOffset(child, 4u), sizeof(uint32_t)},
+		               earlier, untracked_write);
+	}
+	ShaderTextureResource target {};
+	std::copy_n(root.begin(), std::size(target.fields), target.fields);
+	LogTexture(log, "2711-target", target, true);
+	const auto range = PipelineImageAllocation(target);
+	LogAllocation(log, "2711-target", range.value_or(MemoryRange {}), earlier, untracked_write, true);
+	if (!range) {
+		return {};
+	}
+	CaptureTexture(capture, "2711-target-before.storage.bin", range, earlier, untracked_write);
+	CapturedWrites writes(*range);
+	if (target.MetaAddr() != 0u || target.MetaCompress() || target.WriteCompress()) {
+		const auto metadata = PipelineMetadataAllocation(target);
+		LogAllocation(log, "2711-target-metadata", metadata.value_or(MemoryRange {}), earlier, untracked_write, true);
+		CaptureTexture(capture, "2711-target-before.dcc.bin", metadata, earlier, untracked_write);
+		if (metadata) {
+			writes.Append(*metadata);
+		} else {
+			writes.fully_described = false;
+		}
+	}
+	return writes;
+}
+
 struct HdrSeedImage {
 	const char* role;
 	uint32_t offset;
@@ -5470,6 +6687,151 @@ CapturedWrites CaptureHdrSeed(Capture& capture, const NeoQueue::DirectCompute& d
 	return outputs;
 }
 
+bool CaptureWave32TileListSetup(Capture& capture, const GuestShaderProgram& program,
+                               const NeoQueue::DirectCompute& dispatch,
+                               std::span<const PriorWrite> earlier, bool untracked_write) {
+	const bool setup = program.hash == 0x81df546d78a54892ull && program.words.size() == 48u &&
+	                   dispatch.rsrc1 == 0x402c0040u && dispatch.rsrc2 == 0x88u &&
+	                   dispatch.launch.counts == std::array {5120u, 1u, 1u};
+	const bool clear = program.hash == 0x739c594b5b76b5e7ull && program.words.size() == 24u &&
+	                   dispatch.rsrc1 == 0x402c0080u && dispatch.rsrc2 == 0x188u &&
+	                   dispatch.launch.counts == std::array {1024u, 5u, 1u};
+	if ((!setup && !clear) || program.type != Prospero::ShaderBinaryType::kCs ||
+	    program.scratch_size_dwords != 0u || dispatch.launch.initiator != 0x8041u || dispatch.rsrc3 != 0u ||
+	    dispatch.thread_registers != std::array<std::optional<uint32_t>, 3> {32u, 1u, 1u} ||
+	    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; })) {
+		return false;
+	}
+
+	auto& log = capture.Manifest();
+	const auto label = setup ? "81df" : "739c";
+	log.Printf("%s tile-list setup diagnostic only. Earlier writes may invalidate pre-submission bytes.\n", label);
+	std::array<uint32_t, 0x50u / sizeof(uint32_t)> srt {};
+	const MemoryRange root {VolumeCaptureRoot(dispatch, 2u), setup ? 0x50u : 0x28u};
+	if (!CaptureTexture(capture, fmt::format("{}-local-srt.bin", label).c_str(), root, earlier,
+	                    untracked_write, srt.data())) {
+		return true;
+	}
+	for (size_t slot = 0; slot < (setup ? 5u : 2u); ++slot) {
+		const auto view = VisibilityDescriptor(srt, slot * 0x10u);
+		log.Printf("%s V# +0x%02zx %08x %08x %08x %08x\n", label, slot * 0x10u,
+		           view.fields[0], view.fields[1], view.fields[2], view.fields[3]);
+	}
+	if (setup) {
+		if (HasPriorVolumeWrite(root, earlier)) {
+			return true;
+		}
+		// The argument buffers contain 12-byte writes in 32-byte records.
+		// Keep the gaps so a replay can verify that the shader preserves them.
+		constexpr std::array<unsigned, 5> records {6u, 24u, 5120u * 32u, 5120u * 32u, 22u};
+		for (size_t slot = 0; slot < records.size(); ++slot) {
+			const auto view = VisibilityDescriptor(srt, slot * 0x10u);
+			const auto stride = view.Stride();
+			const auto flags = view.fields[3];
+			const bool checked = slot < 2u ? stride == 1u && flags == 0x30005004u
+			                               : (stride == 1u && flags == 0x00005204u) ||
+			                                 (stride == 4u && flags == 0x00014204u);
+			const auto bytes = slot < 2u ? (records[slot] - 1u) * 32u + 12u : records[slot] * stride;
+			const auto range = checked ? VolumeBufferWindow(view, 0u, bytes) : std::nullopt;
+			CaptureTexture(capture, fmt::format("81df-output-{}-before.storage.bin", slot).c_str(),
+			               range, earlier, untracked_write);
+		}
+		return true;
+	}
+
+	std::array<uint32_t, 1> pitch {};
+	const MemoryRange pitch_range {AddOffset(NeoPm4::DecodeAddress(srt[8], srt[9]), 0x14u), sizeof(pitch)};
+	if ((pitch_range.address & 3u) != 0u ||
+	    !CaptureTexture(capture, "739c-row-pitch.bin", pitch_range, earlier, untracked_write, pitch.data()) ||
+	    HasPriorVolumeWrite(root, earlier) || HasPriorVolumeWrite(pitch_range, earlier) ||
+	    pitch[0] != 0x8000u) {
+		return true;
+	}
+	constexpr uint32_t Records = 1024u * 32u * 5u;
+	constexpr std::array strides {1u, 4u};
+	constexpr std::array flags {0x00005204u, 0x00014204u};
+	for (size_t slot = 0; slot < strides.size(); ++slot) {
+		const auto view = VisibilityDescriptor(srt, slot * 0x10u);
+		const auto range = view.fields[1] >> 16u == strides[slot] && view.NumRecords() == Records &&
+		                           view.fields[3] == flags[slot]
+		                       ? VolumeBufferWindow(view, 0u, uint64_t {Records} * strides[slot])
+		                       : std::nullopt;
+		CaptureTexture(capture, fmt::format("739c-output-{}-before.storage.bin", slot).c_str(),
+		               range, earlier, untracked_write);
+	}
+	return true;
+}
+
+bool CaptureTileListRasterSetup(Capture& capture, const GuestShaderProgram& program,
+                                const NeoQueue::DirectCompute& dispatch,
+                                std::span<const PriorWrite> earlier, bool untracked_write) {
+	constexpr std::array Groups {10u, 6u, 64u};
+	constexpr std::array<std::optional<uint32_t>, 3> Threads {8u, 8u, 1u};
+	if (program.hash != 0x12a4c2d1d106bb48ull || program.words.size() != 80u ||
+	    program.type != Prospero::ShaderBinaryType::kCs || program.scratch_size_dwords != 0u ||
+	    dispatch.rsrc1 != 0x402c0081u || dispatch.rsrc2 != 0xb8au || dispatch.rsrc3 != 0u ||
+	    dispatch.launch.initiator != 0x41u || dispatch.launch.counts != Groups ||
+	    dispatch.thread_registers != Threads || dispatch.user_sgprs[4] != 3u ||
+	    std::ranges::any_of(dispatch.start, [](auto value) { return value.value_or(0u) != 0u; })) {
+		return false;
+	}
+
+	auto& log = capture.Manifest();
+	log.Printf("12a4 tile-list raster setup diagnostic only. Saved ranges are pre-submission backing.\n");
+	std::array<uint32_t, 0x50u / sizeof(uint32_t)> srt {};
+	const MemoryRange root {VolumeCaptureRoot(dispatch, 2u), sizeof(srt)};
+	if (!CaptureTexture(capture, "12a4-local-srt.bin", root, earlier, untracked_write, srt.data())) {
+		return true;
+	}
+	const auto constants = VisibilityDescriptor(srt, 0x00u);
+	const auto arguments = VisibilityDescriptor(srt, 0x10u);
+	const auto counts = VisibilityDescriptor(srt, 0x20u);
+	for (const auto& [offset, view] : std::array {std::pair {0x00u, constants},
+	                                            std::pair {0x10u, arguments},
+	                                            std::pair {0x20u, counts}}) {
+		log.Printf("12a4 V# +0x%02x %08x %08x %08x %08x\n", offset,
+		           view.fields[0], view.fields[1], view.fields[2], view.fields[3]);
+	}
+	ShaderTextureResource image {};
+	std::memcpy(image.fields, srt.data() + 0x30u / sizeof(uint32_t), sizeof(image.fields));
+	capture.Save("12a4-tile-image-tsharp.bin", AddOffset(root.address, 0x30u),
+	             std::as_bytes(std::span(image.fields)));
+	LogTexture(log, "12a4 tile image", image, false);
+	if (HasPriorVolumeWrite(root, earlier)) {
+		log.Printf("12a4 descendant reads deferred because an earlier planned write overlaps the SRT\n");
+		return true;
+	}
+
+	// +0x5c reads only the two viewport dimensions. Keep their original FP32 bits.
+	CaptureTexture(capture, "12a4-viewport-0044-before.bin",
+	               VolumeBufferWindow(constants, 0x44u, 8u), earlier, untracked_write);
+	// At global x=y=0, each z lane stores four DWORDs at z*16.
+	CaptureTexture(capture, "12a4-argument-rows-before.storage.bin",
+	               VolumeBufferWindow(arguments, 0u, Groups[2] * 16u), earlier, untracked_write);
+	// +0x110 indexes a DWORD with x*y*z. Use the launch envelope before the
+	// dimension-based mask and retain the gaps as evidence of the sparse stores.
+	constexpr uint64_t IndexCapacity = uint64_t {Groups[0] * *Threads[0] - 1u} *
+	                                   (Groups[1] * *Threads[1] - 1u) * (Groups[2] - 1u) + 1u;
+	const auto count_records = std::min<uint64_t>(counts.NumRecords(), IndexCapacity);
+	const auto count_bytes = count_records == 0u ? 0u :
+	    std::min(counts.GetSize(), (count_records - 1u) * counts.Stride() + sizeof(uint32_t));
+	CaptureTexture(capture, "12a4-count-rows-before.storage.bin",
+	               VolumeBufferWindow(counts, 0u, count_bytes), earlier, untracked_write);
+
+	// The d16 image store addresses mip zero and one 2D layer. Preserve its
+	// original layout and any described metadata, even if another stage owns the preimage.
+	constexpr uint64_t MaxTileListImageBytes = 1024u * 1024u;
+	const auto image_range = image.Type() == Prospero::ImageType::kColor2D && image.BaseLevel() == 0u &&
+	                                 image.LastLevel() == 0u && image.MaxMip() == 0u
+	                             ? PipelineImageAllocation(image, MaxTileListImageBytes) : std::nullopt;
+	CaptureTexture(capture, "12a4-tile-image-before.storage.bin", image_range, earlier, untracked_write);
+	if (image.MetaAddr() != 0u || image.MetaCompress() || image.WriteCompress()) {
+		const auto metadata = image_range ? PipelineMetadataAllocation(image) : std::nullopt;
+		CaptureTexture(capture, "12a4-tile-image-metadata-before.storage.bin", metadata, earlier, untracked_write);
+	}
+	return true;
+}
+
 CapturedWrites CaptureDispatch(Capture& capture, const NeoQueue::DirectCompute& dispatch,
                                const NeoPm4::PacketLocation& location,
                                std::span<const PriorWrite> earlier, bool untracked_write,
@@ -5489,6 +6851,29 @@ CapturedWrites CaptureDispatch(Capture& capture, const NeoQueue::DirectCompute& 
 	           Pm4::ComputeWaveSize(dispatch.launch.initiator));
 	const auto program = CaptureComputeProgram(capture, dispatch);
 	if (!program) {
+		return {};
+	}
+	if (CaptureWave32TileListSetup(capture, *program, dispatch, earlier, untracked_write) ||
+	    CaptureTileListRasterSetup(capture, *program, dispatch, earlier, untracked_write)) {
+		return {};
+	}
+	if (capture_unclassified_roots && MatchC91bCapture(*program, dispatch)) {
+		if (post_world.c91b_bytes != 0u) {
+			CaptureC91b(capture, dispatch, earlier, untracked_write, post_world.c91b_bytes);
+		} else {
+			log.Printf("C91B capture exhausted its submission budget\n");
+		}
+		return {};
+	}
+	if (MatchBoundedImageClear(*program, dispatch)) {
+		return CaptureBoundedImageClear(capture, dispatch, earlier, untracked_write);
+	}
+	if (MatchWorldMaterialResolve(*program, dispatch)) {
+		if (!post_world.material_resolve) {
+			post_world.material_resolve = true;
+			return CaptureWorldMaterialResolve(capture, dispatch, earlier, untracked_write, post_world.bytes);
+		}
+		log.Printf("0115 material resolve capture already attempted for this submission\n");
 		return {};
 	}
 	if (MatchHdrSeedCapture(*program, dispatch)) {
@@ -6150,7 +7535,14 @@ CapturedWrites CaptureIndirectDispatch(Capture& capture, const NeoQueue::Indirec
 	     (program->hash == 0x1ea29c1ce16971ebull && program->words.size() == 968u) ||
 	     (program->hash == 0xc5b4611a45379050ull && program->words.size() == 952u))) {
 		return CaptureIndirectCull(capture, dispatch, program->hash != 0xb266c38aef99ada8ull,
-		                           program->hash == 0xc5b4611a45379050ull, earlier, untracked_write);
+		                           program->hash == 0xc5b4611a45379050ull, false, earlier, untracked_write);
+	}
+	const bool static_plane_cull = program->hash == 0x98c5f94028e214d7ull && program->words.size() == 1140u;
+	const bool clustered_plane_cull = program->hash == 0x101ed3c17cd4be30ull && program->words.size() == 996u;
+	if (program->type == Prospero::ShaderBinaryType::kCs && program->scratch_size_dwords == 0u &&
+	    (static_plane_cull || clustered_plane_cull)) {
+		return CaptureIndirectCull(capture, dispatch, clustered_plane_cull, clustered_plane_cull, true,
+		                           earlier, untracked_write);
 	}
 	if (program->hash != 0x33fe0755e36247a1ull || program->words.size() != 176u ||
 	    program->scratch_size_dwords != 0) {
@@ -6639,6 +8031,38 @@ void CaptureNeoHdr2064Preflight(const NeoQueue::IndirectCompute& dispatch,
 	}
 }
 
+void CaptureNeoPackedGridPermutationInputs(
+    std::span<const NeoQueue::SnapshotRange, 4> ranges,
+    std::span<const std::span<const uint8_t>, 4> inputs) {
+	if (!Config::GraphicsDebugDumpEnabled()) {
+		return;
+	}
+	constexpr std::array<size_t, 4> Sizes {0x38u, 0x1cu, 0xf198u, 0x78ccu};
+	for (size_t i = 0; i < Sizes.size(); ++i) {
+		if (ranges[i].bytes != Sizes[i] || inputs[i].size() != Sizes[i] ||
+		    !ValidRange({ranges[i].address, ranges[i].bytes})) {
+			return;
+		}
+	}
+	static std::atomic_bool captured {};
+	if (captured.exchange(true, std::memory_order_relaxed)) {
+		return;
+	}
+	const auto folder = Config::GetShaderLogFolder() / "neo-packed-grid-permutation-ordered" /
+	                    fmt::format("{:012x}", ranges.front().address);
+	size_t remaining = MaxCaptureBytes;
+	VolumeBackingFiles backing;
+	Capture capture(folder, remaining, backing);
+	if (!capture.IsOpen()) {
+		return;
+	}
+	capture.Manifest().Printf("Ordered CS139A external permutation inputs copied before native execution.\n");
+	constexpr std::array names {"srt.bin", "scalars.bin", "selectors.bin", "source.bin"};
+	for (size_t i = 0; i < ranges.size(); ++i) {
+		capture.Save(names[i], ranges[i].address, std::as_bytes(inputs[i]));
+	}
+}
+
 void CaptureRejectedNeoComputes(const NeoQueue::Plan& plan, uint64_t submission_guest_va,
                                 const NeoPm4::PacketLocation* rejected_operation,
                                 bool capture_unclassified_roots) {
@@ -6647,6 +8071,34 @@ void CaptureRejectedNeoComputes(const NeoQueue::Plan& plan, uint64_t submission_
 	}
 	const auto folder = Config::GetShaderLogFolder() / "neo-rejected-queue" /
 	                    fmt::format("{:012x}", submission_guest_va);
+	if (capture_unclassified_roots) {
+		CaptureAceBvhBuilds(plan, folder);
+		// Large ACE chains repeat a program hundreds of times before its successor.
+		// Keep one program snapshot per address independently of resource sampling.
+		constexpr size_t MaxPrograms = 64u;
+		size_t program_bytes = 2u * 1024u * 1024u;
+		std::set<uint64_t> programs;
+		VolumeBackingFiles program_backing;
+		for (const auto& operation: plan.operations) {
+			const auto* direct = std::get_if<NeoQueue::DirectCompute>(&operation.value);
+			const NeoQueue::ComputeRegisters* dispatch = direct ? direct :
+			    static_cast<const NeoQueue::ComputeRegisters*>(std::get_if<NeoQueue::IndirectCompute>(&operation.value));
+			if (!dispatch || !dispatch->program_guest_va || !programs.insert(*dispatch->program_guest_va).second) {
+				continue;
+			}
+			Capture capture(folder / "ace-programs" / fmt::format("{:012x}", *dispatch->program_guest_va),
+			                program_bytes, program_backing);
+			if (capture.IsOpen()) {
+				capture.Manifest().Printf("First observed ACE use at 0x%" PRIx64 "+DWORD 0x%zx. "
+				                          "Shader bytes are CPU-visible before executing the queue.\n",
+				                          operation.location.buffer_guest_va, operation.location.dword_offset);
+				CaptureComputeProgram(capture, *dispatch);
+			}
+			if (programs.size() == MaxPrograms || program_bytes == 0u) {
+				break;
+			}
+		}
+	}
 	size_t                  remaining = rejected_operation ? MaxCaptureBytes / 2u : MaxCaptureBytes;
 	size_t                  focused_remaining = MaxCaptureBytes - remaining;
 	size_t                  index_image_budget = F3ffIndexImageBytes;
@@ -6698,6 +8150,8 @@ void CaptureRejectedNeoComputes(const NeoQueue::Plan& plan, uint64_t submission_
 				}
 			}
 			writes.push_back({{copy->destination, copy->bytes}, op.location});
+		} else if (const auto* write = std::get_if<NeoQueue::WriteData>(&op.value)) {
+			writes.push_back({{write->destination, write->Bytes()}, op.location});
 		} else if (const auto* release = std::get_if<NeoQueue::Release>(&op.value)) {
 			if (release->data != NeoQueue::ReleaseData::None) {
 				const auto size = release->data == NeoQueue::ReleaseData::Immediate32 ? 4u : 8u;

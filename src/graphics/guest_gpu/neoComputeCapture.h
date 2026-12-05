@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace Libs::Graphics::NeoPm4 {
 struct PacketLocation;
@@ -15,6 +16,7 @@ struct DirectCompute;
 struct IndirectCompute;
 struct Release;
 struct Plan;
+struct SnapshotRange;
 } // namespace Libs::Graphics::NeoQueue
 
 namespace Libs::Graphics {
@@ -75,9 +77,11 @@ inline constexpr uint32_t Initiator    = 0x61u;
 inline constexpr size_t   ShaderDwords = 12u;
 inline constexpr uint32_t ThreadsPerGroup = 64u;
 inline constexpr uint32_t MaxInvocations = 0x40000u;
+inline constexpr uint32_t LargeFillInvocations = 0x80000u;
 
 constexpr bool SupportedInvocations(uint32_t count) {
-	return count != 0 && count <= MaxInvocations && count % ThreadsPerGroup == 0;
+	return (count != 0 && count <= MaxInvocations && count % ThreadsPerGroup == 0) ||
+	       count == LargeFillInvocations;
 }
 
 struct Fill {
@@ -93,6 +97,11 @@ struct Fill {
 // Called with an already matched packed-grid checkpoint, before taking its first prefix.
 void CaptureNeoPackedGridPreflight(const NeoQueue::Plan& plan, uint64_t submission_guest_va,
                                    uint64_t anchor_ib, uint64_t fence_guest_va);
+
+// The caller supplies the exact retired CS139A SRT, scalar, selector and source snapshots in order.
+void CaptureNeoPackedGridPermutationInputs(
+    std::span<const NeoQueue::SnapshotRange, 4> ranges,
+    std::span<const std::span<const uint8_t>, 4> inputs);
 
 enum class NeoHdr2064ReadRole { Ordinary, Arguments, Counts, Packed, SlotState };
 enum class NeoHdr2064ReadOrigin {

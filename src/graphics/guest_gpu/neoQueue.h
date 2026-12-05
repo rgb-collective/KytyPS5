@@ -70,6 +70,14 @@ struct DmaCopy {
 	uint32_t bytes;
 };
 
+struct WriteData {
+	uint32_t control;
+	uint64_t destination;
+	std::vector<uint32_t> words;
+
+	uint64_t Bytes() const { return words.size() * sizeof(uint32_t); }
+};
+
 struct Flip {
 	Barrier  barrier;
 	int      handle;
@@ -118,7 +126,7 @@ struct IndexedIndirectDraw {
 
 using Operation =
     std::variant<Barrier, Release, Wait, NeoGraphics::FirstDraw, DirectCompute, IndirectCompute,
-                 Flip, WaitForFlip, DmaCopy, IndirectDraw, IndexedIndirectDraw>;
+                 Flip, WaitForFlip, DmaCopy, IndirectDraw, IndexedIndirectDraw, WriteData>;
 
 struct OrderedOperation {
 	NeoPm4::PacketLocation location;
@@ -259,6 +267,7 @@ struct Callbacks {
 	std::optional<size_t> (*draw_direct_batch)(void*, std::span<const OrderedOperation>) = nullptr;
 	// The backend reads the five argument DWORDs at this ordered callback.
 	bool (*draw_indexed_indirect)(void*, const IndexedIndirectDraw&) = nullptr;
+	bool (*write_data)(void*, const WriteData&) = nullptr;
 };
 
 // Resume at next_operation after a blocked wait. The cursor never replays a finished operation.

@@ -54,6 +54,7 @@ constexpr uint64_t IndirectPointDirectMeshGeometry = 0x27b37a65c752fcd1ull;
 constexpr uint64_t IndirectPointCompactMeshGeometry = 0xe9e7c98dc38fe0d5ull;
 constexpr uint64_t DirectSkinnedPointGeometry = 0xa0f7a4b2e5c3e780ull;
 constexpr uint64_t DepthAtlasGeometry = 0xd1fd3c74f981ae5full;
+constexpr uint64_t DepthAtlasExtendedUserGeometry = 0x703e50a6d2352bfbull;
 constexpr uint64_t DepthAtlasSkinnedGeometry = 0x10d452c232b244acull;
 constexpr uint64_t DepthAtlasWeightedGeometry = 0x8d0f94fdc0135705ull;
 constexpr uint64_t DepthAtlasPixel = 0xfeb8c37bb0434d6dull;
@@ -61,6 +62,7 @@ constexpr uint64_t OffscreenColorGeometry = 0x66a7be2556b0a46aull;
 constexpr uint64_t OffscreenColorPixel = 0xd06ec3f556a93781ull;
 constexpr uint64_t DisplayColorPixel = 0xc586e9d7fe32135dull;
 constexpr uint64_t TileListColorPixel = 0x79132751b4e86efdull;
+constexpr uint64_t IndirectPaletteColorGeometry = 0x3e75849c96c0a322ull;
 
 bool IsIndirectPointGeometry(uint64_t hash) {
 	return hash == IndirectPointDirectMeshGeometry || hash == IndirectPointCompactMeshGeometry ||
@@ -542,7 +544,8 @@ bool HasWorldDepthCaptureState(const NeoGraphics::FirstDraw& draw, bool dither =
                                bool six_targets = false, uint32_t ps_in_control = 5u,
                                uint32_t vs_out_config = 8u, bool indirect_dither = false,
                                bool front_face = false, bool skinned_indirect = false, bool layered_7aae = false,
-                               bool layered_5a3d = false, bool ps_c939 = false, bool ps_e959 = false) {
+                               bool layered_5a3d = false, bool ps_c939 = false, bool ps_e959 = false,
+                               bool ps_e27b = false) {
 	const auto geometry_rsrc2 = dither ? 0x00090014u :
 	                           (skinned_indirect || layered_7aae || layered_5a3d || ps_c939 || ps_e959) ? 0x00090016u : 0x00090018u;
 	if (draw.indices || draw.primitive_type != 1u || draw.initiator != 2u ||
@@ -550,9 +553,9 @@ bool HasWorldDepthCaptureState(const NeoGraphics::FirstDraw& draw, bool dither =
 	    draw.color0.width != 2560u || draw.color0.height != 1440u) {
 		return false;
 	}
-	const uint32_t input = (layered_7aae || ps_c939 || ps_e959) ? 0x302u : indirect_dither ? 0x2b02u :
+	const uint32_t input = (layered_7aae || ps_c939 || ps_e959) ? 0x302u : (indirect_dither || ps_e27b) ? 0x2b02u :
 	                       dither ? 0x2302u : front_face ? 0x1b02u : 0x0b02u;
-	const uint32_t depth_shader_control = indirect_dither ? 0x70u : dither ? 0x50u : 0x10u;
+	const uint32_t depth_shader_control = indirect_dither ? 0x70u : (dither || ps_e27b) ? 0x50u : 0x10u;
 	constexpr std::array context {
 	    std::pair {Pm4::SPI_SHADER_Z_FORMAT, 0u},
 	    std::pair {Pm4::PA_CL_VPORT_XSCALE, 0x44a00000u},
@@ -625,7 +628,7 @@ bool HasWorldDepthCaptureState(const NeoGraphics::FirstDraw& draw, bool dither =
 		       draw.context.Value(Pm4::CB_COLOR0_CLEAR_WORD1 + Cb5) == 0u &&
 		       draw.context.Value(Pm4::CB_BLEND0_CONTROL + 5u) == 0x20010001u;
 	}
-	if (indirect_dither || front_face || ps_in_control != 5u || vs_out_config != 8u) {
+	if (indirect_dither || front_face || ps_e27b || ps_in_control != 5u || vs_out_config != 8u) {
 		return draw.context.Value(Pm4::SPI_PS_IN_CONTROL) == ps_in_control &&
 		       draw.context.Value(Pm4::SPI_VS_OUT_CONFIG) == vs_out_config &&
 		       (!front_face || draw.context.Value(Pm4::PA_SU_SC_MODE_CNTL) == 0x01000248u);
@@ -1032,7 +1035,7 @@ void CaptureDepthAtlasPointTargets(DrawCapture& capture, const NeoGraphics::Firs
 }
 
 void CaptureDepthAtlasPointResources(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
-                                     std::span<const PriorWrite> earlier) {
+                                     uint32_t packed_user_offset, std::span<const PriorWrite> earlier) {
 	CaptureDepthAtlasPointTargets(capture, draw, earlier);
 	constexpr auto user = Pm4::SPI_SHADER_USER_DATA_GS_0;
 	const auto root_va = UserPointer(draw, user + 4u);
@@ -1053,8 +1056,8 @@ void CaptureDepthAtlasPointResources(DrawCapture& capture, const NeoGraphics::Fi
 	}
 	const auto frame = NeoPm4::DecodeAddress(root[0x30u / 4u], root[0x34u / 4u]);
 	CaptureImageLoadBacking(capture, "depth-atlas-frame-matrix", AddOffset(frame, 0x160u), 64u, earlier);
-	const auto low = draw.shader.Value(user + 6u).value_or(0);
-	const auto high = draw.shader.Value(user + 7u).value_or(0);
+	const auto low = draw.shader.Value(user + packed_user_offset).value_or(0);
+	const auto high = draw.shader.Value(user + packed_user_offset + 1u).value_or(0);
 	const auto packed = (uint64_t {high & 0xfffu} << 36u) | (uint64_t {low} << 4u);
 	const auto bytes = uint64_t {high >> 12u} << 4u;
 	if (bytes >= 0x7cu) {
@@ -1337,7 +1340,7 @@ uint64_t SharedPointUserPointer(const NeoGraphics::FirstDraw& draw, uint32_t ind
 
 bool ReadFiveTargetInput(DrawCapture& capture, std::string_view role, uint64_t address,
                          std::span<std::byte> bytes, std::span<const PriorWrite> earlier,
-                         size_t max_bytes = MaxFileBytes) {
+                         size_t max_bytes = MaxFileBytes, size_t* budget = nullptr) {
 	constexpr uint64_t GuestAddressLimit = uint64_t {1} << 48u;
 	auto& manifest = capture.Manifest();
 	if (address == 0 || (address & 3u) != 0 || address >= GuestAddressLimit ||
@@ -1354,12 +1357,12 @@ bool ReadFiveTargetInput(DrawCapture& capture, std::string_view role, uint64_t a
 		manifest.Printf("%.*s requires an ordered snapshot\n", static_cast<int>(role.size()), role.data());
 		return false;
 	}
-	return capture.Read(role, address, bytes, max_bytes);
+	return capture.Read(role, address, bytes, max_bytes, budget);
 }
 
 bool ReadFiveTargetBuffer(DrawCapture& capture, std::string_view role, const ShaderBufferResource& buffer,
                           uint64_t offset, std::span<std::byte> bytes, std::span<const PriorWrite> earlier,
-                          size_t max_bytes = MaxFileBytes) {
+                          size_t max_bytes = MaxFileBytes, size_t* budget = nullptr) {
 	const auto extent = buffer.GetSize();
 	if (!IsPointBuffer(buffer) || offset > UINT32_MAX || bytes.size() > uint64_t {UINT32_MAX} + 1u - offset ||
 	    offset > extent || bytes.size() > extent - offset) {
@@ -1368,12 +1371,17 @@ bool ReadFiveTargetBuffer(DrawCapture& capture, std::string_view role, const Sha
 		return false;
 	}
 	return ReadFiveTargetInput(capture, role, AddOffset(buffer.Base48(), static_cast<uint32_t>(offset)),
-	                           bytes, earlier, max_bytes);
+	                           bytes, earlier, max_bytes, budget);
 }
 
 void CaptureFiveTargetTextureBacking(DrawCapture& capture, const std::string& role,
                                      const ShaderTextureResource& texture, std::span<const PriorWrite> earlier,
                                      TextureCaptureBudget& budget, bool material, size_t max_color_bytes);
+
+void CaptureWorldLayerTextureBacking(DrawCapture& capture, const std::string& role,
+                                     const ShaderTextureResource& texture,
+                                     std::span<const PriorWrite> earlier, TextureCaptureBudget& budget,
+                                     bool material);
 
 void CaptureIndexedIndirectSrtInputs(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
                                      uint64_t gs_hash, uint64_t ps_hash,
@@ -1386,8 +1394,11 @@ void CaptureIndexedIndirectSrtInputs(DrawCapture& capture, const NeoGraphics::Fi
 	const bool exact_pair = (profile_2897 || profile_7756) && draw.gs.rsrc2 == 0x00030010u &&
 	                        draw.ps.rsrc2 == 0x10u && draw.primitive_type == 4u &&
 	                        draw.shader_stages == 0x02002000u && draw.location.header == 0xc0032500u;
-	const bool measured_instances = args.instance_count == 1u || (profile_7756 && args.instance_count == 2u);
-	const bool ordered_positive = exact_pair && ordered && args.index_count == (profile_2897 ? 48u : 6u) &&
+	// Published instances are the ordered GPU-produced argument word. Restrict
+	// this diagnostic to the largest counts seen for each original pair.
+	const uint32_t max_instances = profile_2897 ? 3u : 7u;
+	const bool measured_instances = args.instance_count != 0u && args.instance_count <= max_instances;
+	const bool ordered_candidate = exact_pair && ordered && args.index_count == (profile_2897 ? 48u : 6u) &&
 	                              measured_instances && args.first_index == 0u && args.vertex_offset == 0 &&
 	                              args.first_instance == 0u && draw.context.Value(Pm4::CB_TARGET_MASK) == 0x3ffu &&
 	                              draw.context.Value(Pm4::CB_SHADER_MASK) == 0x3ffu &&
@@ -1439,8 +1450,31 @@ void CaptureIndexedIndirectSrtInputs(DrawCapture& capture, const NeoGraphics::Fi
 	const auto geometry_name = [&](std::string_view role) {
 		return fmt::format("{}-{}", profile_2897 ? "indexed-2897" : "indexed-7756", role);
 	};
+	std::array<uint32_t, 0x20u / 4u> global_words {};
+	const bool have_global = read(name("global.bin"), global, global_words);
+	std::array<uint32_t, 0xd0u / 4u> local_words {};
+	const bool have_local = read(name("local.bin"), local, local_words);
+	const auto vsharp = [](const auto& words, uint32_t offset) {
+		ShaderBufferResource result {};
+		std::memcpy(result.fields, words.data() + offset / sizeof(uint32_t), sizeof(result.fields));
+		return result;
+	};
+	const auto remap = vsharp(local_words, 0x60u);
+	const auto models = vsharp(local_words, 0x30u);
+	const auto bounded_models = [&](const ShaderBufferResource& view, uint32_t stride) {
+		return IsPointBuffer(view) && view.Stride() == stride && view.fields[3] == 0x5204u &&
+		       view.NumRecords() != 0u && view.NumRecords() <= 7u;
+	};
+	const bool ordered_positive = ordered_candidate && have_local && bounded_models(remap, 4u) &&
+	                              bounded_models(models, 64u) && args.instance_count <= remap.NumRecords();
+	if (ordered_candidate && !ordered_positive) {
+		capture.Manifest().Printf("Ordered %u GPU-produced instances lack checked remap/model V# windows\n",
+		                          args.instance_count);
+	}
 	if (ordered_positive) {
-		capture.Manifest().Printf("Bounded positive inputs captured after earlier graphics operations.\n");
+		capture.Manifest().Printf("Bounded positive inputs captured after earlier graphics operations: "
+		                          "%u GPU-produced instances, %u remap rows, %u model rows\n",
+		                          args.instance_count, remap.NumRecords(), models.NumRecords());
 	}
 	TextureCaptureBudget textures {ordered_positive ? MaxFiveTargetTextureQueueBytes : 0u, {}};
 	const auto backing = [&](const std::string& role, const auto& words, bool material) {
@@ -1449,20 +1483,11 @@ void CaptureIndexedIndirectSrtInputs(DrawCapture& capture, const NeoGraphics::Fi
 		}
 		ShaderTextureResource texture {};
 		std::memcpy(texture.fields, words.data(), sizeof(texture.fields));
-		CaptureFiveTargetTextureBacking(capture, role, texture, earlier, textures, material, MaxFiveTargetTextureBytes);
+		CaptureWorldLayerTextureBacking(capture, role, texture, earlier, textures, material);
 	};
-	std::array<uint32_t, 0x20u / 4u> global_words {};
-	const bool have_global = read(name("global.bin"), global, global_words);
-	std::array<uint32_t, 0xd0u / 4u> local_words {};
-	const bool have_local = read(name("local.bin"), local, local_words);
 	const auto fixed = [&](std::string_view name, uint64_t base, uint32_t offset, size_t bytes) {
 		std::array<std::byte, 64> values {};
 		return ReadFiveTargetInput(capture, name, AddOffset(base, offset), std::span(values).first(bytes), earlier);
-	};
-	const auto vsharp = [](const auto& words, uint32_t offset) {
-		ShaderBufferResource result {};
-		std::memcpy(result.fields, words.data() + offset / sizeof(uint32_t), sizeof(result.fields));
-		return result;
 	};
 	const auto window = [&](std::string_view name, const ShaderBufferResource& view,
 	                        uint32_t offset, size_t bytes) {
@@ -1492,14 +1517,43 @@ void CaptureIndexedIndirectSrtInputs(DrawCapture& capture, const NeoGraphics::Fi
 		fixed(name("frame-00a0-00df.bin"), frame, 0xa0u, 64u);
 		fixed(name("constants-0000-002f.bin"), constants, 0u, 48u);
 		if (ordered_positive) {
+			// Merged NGG users 6/7 are the byte-addressed position V# packed
+			// into address/size units of 16, used by both exact GS programs.
+			const auto user = Pm4::SPI_SHADER_USER_DATA_GS_0;
+			const auto lo = draw.shader.Value(user + 6u);
+			const auto hi = draw.shader.Value(user + 7u);
+			const uint32_t packed_limit = profile_2897 ? 0x1e0u : 0x90u;
+			if (lo && hi && (*hi >> 12u) * 16u == packed_limit) {
+				const auto address = (uint64_t {*hi & 0xfffu} << 36u) | (uint64_t {*lo} << 4u);
+				std::array<std::byte, 0x1e0u> packed {};
+				ReadFiveTargetInput(capture, name("packed-positions.bin"), address,
+				                    std::span(packed).first(packed_limit), earlier);
+			} else {
+				capture.Manifest().Printf("Indexed packed position V# differs from its captured extent\n");
+			}
 			fixed(name("frame-0054.bin"), frame, 0x54u, 4u);
 			fixed(name("frame-0160-019f.bin"), frame, 0x160u, 64u);
 			fixed(name("frame-01a0-01df.bin"), frame, 0x1a0u, 64u);
 			fixed(name("constants-0030-0037.bin"), constants, 0x30u, 8u);
+			if (profile_2897) {
+				fixed(name("constants-ordered.bin"), constants, 0u, 0x44u);
+			}
 			for (const auto& [offset, max_bytes] : {std::pair {0x00u, 0x10000u}, {0x10u, 0x1000u},
 			                                      {0x20u, 0x1000u}, {0x30u, 0x20000u}, {0x40u, 0x100000u},
 			                                      {0x50u, 0x1000u}, {0x60u, 0x10000u}, {0x70u, 0x40000u}}) {
 				full_view(name(fmt::format("local-{:04x}-ordered.bin", offset)), vsharp(local_words, offset), max_bytes);
+			}
+			// The authentic NGG VS reads local+0x60 at v8 (instance ID) and
+			// uses the low 16 bits to load its model from local+0x30.
+			std::array<uint32_t, 7> reached {};
+			const auto records = std::span(reached).first(args.instance_count);
+			if (ReadFiveTargetBuffer(capture, name("reached-remap.bin"), remap, 0u,
+			                         std::as_writable_bytes(records), earlier)) {
+				for (size_t index = 0; index < records.size(); ++index) {
+					const auto model = records[index] & 0xffffu;
+					capture.Manifest().Printf("Indexed instance %zu remap word 0x%08x model %u within V# %u\n",
+					                          index, records[index], model, model < models.NumRecords());
+				}
 			}
 			backing(name("inline-0080"), std::span(local_words).subspan(0x80u / sizeof(uint32_t), 8u), false);
 		}
@@ -1519,6 +1573,7 @@ void CaptureIndexedIndirectSrtInputs(DrawCapture& capture, const NeoGraphics::Fi
 		window(fmt::format("{}-values-0008.bin", pixel_prefix), ps_values, 8u, 8u);
 		window(fmt::format("{}-values-0044.bin", pixel_prefix), ps_values, 0x44u, 8u);
 	}
+	std::optional<uint32_t> layer_count;
 	for (const auto offset: {0x1c0u, 0x200u, 0x370u, 0x530u}) {
 		std::array<uint32_t, 4> words {};
 		if (!read(name(fmt::format("scene-{:04x}-vsharp.bin", offset)),
@@ -1526,12 +1581,39 @@ void CaptureIndexedIndirectSrtInputs(DrawCapture& capture, const NeoGraphics::Fi
 			continue;
 		}
 		const auto view = vsharp(words, 0u);
-		if (offset == 0x1c0u) {
-			window("indexed-2897-scene-01c0-data-prefix.bin", view, 0u, 0x60cu);
-		}
 		if (offset == 0x370u) {
 			window("indexed-b591-scene-0370-052c.bin", view, 0x52cu, 4u);
 			window("indexed-b591-scene-0370-05f0.bin", view, 0x5f0u, 4u);
+		}
+		if (!ordered_positive) {
+			if (offset == 0x1c0u) {
+				window("indexed-2897-scene-01c0-data-prefix.bin", view, 0u, 0x60cu);
+			}
+			continue;
+		}
+		if (offset == 0x1c0u) {
+			std::array<uint32_t, 0x550u / sizeof(uint32_t)> wind {};
+			if (view.Stride() == 0x2a8u && view.NumRecords() == 2u && view.fields[3] == 0x5204u &&
+			    ReadFiveTargetBuffer(capture, geometry_name("scene-01c0-data.bin"), view, 0u,
+			                         std::as_writable_bytes(std::span(wind)), earlier)) {
+				layer_count = wind[0];
+			}
+		} else if (offset == 0x200u) {
+			full_view(geometry_name("scene-0200-data.bin"), view, 0x78u);
+		} else if (offset == 0x370u) {
+			// Both GS programs rebind the scene +0x370 V# before the +0x608 read.
+			window(geometry_name("scene-0370-0608.bin"), view, 0x608u, 4u);
+		} else if (have_global && layer_count && view.Stride() == 0x90u && view.NumRecords() == 4u &&
+		           view.fields[3] == 0x5204u && *layer_count <= view.NumRecords()) {
+			const auto table = vsharp(global_words, 0x10u);
+			for (uint32_t row = 0u; row < *layer_count; ++row) {
+				std::array<uint32_t, 0x90u / sizeof(uint32_t)> values {};
+				const auto role = geometry_name(fmt::format("scene-0530-row-{:02x}", row));
+				if (ReadFiveTargetBuffer(capture, role + ".bin", view, uint64_t {row} * sizeof(values),
+				                         std::as_writable_bytes(std::span(values)), earlier)) {
+					texture_slot(role + "-texture", table, values[0x8cu / sizeof(uint32_t)]);
+				}
+			}
 		}
 	}
 	for (const auto offset: {0x930u, 0x990u, 0xc90u, 0xd50u, 0xd90u, 0x10d0u, 0x1110u, 0x1130u}) {
@@ -1543,7 +1625,11 @@ void CaptureIndexedIndirectSrtInputs(DrawCapture& capture, const NeoGraphics::Fi
 	}
 	std::array<uint32_t, 2> light {};
 	if (read(name("scene-11a0-pointer.bin"), AddOffset(scene, 0x11a0u), light)) {
-		fixed(name("scene-11a0-values.bin"), pointer(light[0], light[1]), 0x20u, 32u);
+		const auto child = pointer(light[0], light[1]);
+		if (ordered_positive) {
+			fixed(name("scene-11a0-values-000c.bin"), child, 0x0cu, 20u);
+		}
+		fixed(name("scene-11a0-values.bin"), child, 0x20u, 32u);
 	}
 }
 
@@ -1554,27 +1640,37 @@ struct SkinnedDepthAtlasCaptureProfile {
 	size_t packed_limit;
 };
 
-const SkinnedDepthAtlasCaptureProfile* GetSkinnedDepthAtlasCapture(const NeoGraphics::FirstDraw& draw) {
+bool IsElevenWordDepthAtlasCaptureState(const NeoGraphics::FirstDraw& draw) {
 	using namespace Pm4;
+	return !draw.indices && draw.location.header == 0xc0012d00u && draw.instance_count == 1u &&
+	       draw.primitive_type == 1u && draw.initiator == 2u && draw.shader_stages == 0x82030u &&
+	       draw.gs_back_program_guest_va == 0u && draw.gs.rsrc2 == 0x00090016u &&
+	       draw.ps.rsrc1 == 0x022c0000u && draw.ps.rsrc2 == 4u &&
+	       draw.shader.Value(SPI_SHADER_USER_DATA_GS_0 + 10u) == 0u && draw.color0.write_mask == 0u &&
+	       draw.context.Value(CB_TARGET_MASK) == 0u && draw.context.Value(CB_SHADER_MASK) == 0u &&
+	       draw.context.Value(DB_DEPTH_CONTROL) == 0x00700736u &&
+	       draw.context.Value(DB_DEPTH_SIZE_XY) == 0x0007001fu &&
+	       draw.context.Value(DB_Z_INFO) == 0xa0000181u && draw.context.Value(DB_STENCIL_INFO) == 0x20000180u &&
+	       draw.context.Value(PA_SC_SCREEN_SCISSOR_BR) == 0x00080020u && draw.uconfig.Value(GE_CNTL) == 0x201u;
+}
+
+bool IsDepthAtlasExtendedUserCapture(const NeoGraphics::FirstDraw& draw) {
+	return IsElevenWordDepthAtlasCaptureState(draw) && draw.gs.rsrc1 == 0x022c01c3u &&
+	       draw.vertex_count >= 1u && draw.vertex_count <= 244u &&
+	       draw.context.Value(Pm4::DB_DEPTH_VIEW) == 0x02000000u;
+}
+
+const SkinnedDepthAtlasCaptureProfile* GetSkinnedDepthAtlasCapture(const NeoGraphics::FirstDraw& draw) {
 	static constexpr SkinnedDepthAtlasCaptureProfile SingleWeight {
 	    DepthAtlasSkinnedGeometry, 644u, "depth-atlas-10d4", MaxOrderedPointGeometryBytes,
 	};
 	static constexpr SkinnedDepthAtlasCaptureProfile FourWeights {
 	    DepthAtlasWeightedGeometry, 812u, "depth-atlas-8d0f", 0x1049d0u,
 	};
-	if (draw.indices || draw.location.header != 0xc0012d00u || draw.instance_count != 1u ||
-	    draw.primitive_type != 1u || draw.initiator != 2u || draw.shader_stages != 0x82030u ||
-	    draw.gs_back_program_guest_va != 0u || draw.gs.rsrc2 != 0x00090016u ||
-	    draw.ps.rsrc1 != 0x022c0000u || draw.ps.rsrc2 != 4u ||
-	    draw.shader.Value(SPI_SHADER_USER_DATA_GS_0 + 10u) != 0u || draw.color0.write_mask != 0u ||
-	    draw.context.Value(CB_TARGET_MASK) != 0u || draw.context.Value(CB_SHADER_MASK) != 0u ||
-	    draw.context.Value(DB_DEPTH_CONTROL) != 0x00700736u ||
-	    draw.context.Value(DB_DEPTH_SIZE_XY) != 0x0007001fu ||
-	    draw.context.Value(DB_Z_INFO) != 0xa0000181u || draw.context.Value(DB_STENCIL_INFO) != 0x20000180u ||
-	    draw.context.Value(PA_SC_SCREEN_SCISSOR_BR) != 0x00080020u || draw.uconfig.Value(GE_CNTL) != 0x201u) {
+	if (!IsElevenWordDepthAtlasCaptureState(draw)) {
 		return nullptr;
 	}
-	if (draw.gs.rsrc1 == 0x022c014au && draw.vertex_count >= 1u && draw.vertex_count <= 84u) {
+	if (draw.gs.rsrc1 == 0x022c014au && draw.vertex_count >= 1u && draw.vertex_count <= 128u) {
 		return &SingleWeight;
 	}
 	if (draw.gs.rsrc1 == 0x022c010au && draw.vertex_count == 143u) {
@@ -1800,7 +1896,9 @@ void CaptureFfrIndexedInputs(DrawCapture& capture, const NeoGraphics::FirstDraw&
 
 void CaptureAceGroupedSelectedResources(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
                                         const ShaderBufferResource& instance_table,
-                                        const ShaderBufferResource& pixel_material, bool dd03,
+                                        const ShaderBufferResource& mesh,
+                                        const ShaderBufferResource& remap,
+                                        const ShaderBufferResource& pixel_material, uint32_t active, bool dd03,
                                         std::span<const PriorWrite> earlier, TextureCaptureBudget& budget);
 void CaptureFiveTargetTextureBacking(DrawCapture& capture, const std::string& role,
                                      const ShaderTextureResource& texture,
@@ -2189,12 +2287,14 @@ void CaptureAceIndexedWorldResources(DrawCapture& capture, const NeoGraphics::Fi
 	    !list_selector || !typed(*list_selector, 0x7fcu) || list_selector->NumRecords() != 1u ||
 	    !tables || !typed(*tables, 16u) ||
 	    !window("ace-indexed-tag.bin", *arena, tag_offset, tag) ||
-	    (tag[0] != 0x00018000u && (tag[0] >> 15u != 1u || (tag[0] & 0x7fffu) >= 0x4000u)) ||
+	    ((tag[0] & 0x7fffu) >= 0x4000u ||
+	     ((tag[0] >> 15u) != 1u && ((tag[0] >> 15u) != 3u ||
+	                                (tag[0] != 0x00018000u && !NeoWorldMrt::HasGs74dfFold3Raster(draw))))) ||
 	    !window("ace-indexed-list-selector.bin", *list_selector, 0x7f8u, index)) {
 		return;
 	}
 	// With one GFX point, a one-member folded draw consumes its first compact word.
-	// Retain the original three-word diagnostic for the earlier length-three tag.
+	// The standard-depth Fold3 draw consumes three words in the same allocation block.
 	std::array<ShaderBufferResource, 1> list {};
 	if (index[0] < tables->NumRecords() &&
 	    window("ace-indexed-list-vsharp.bin", *tables, uint64_t {index[0]} * 16u, list) &&
@@ -2209,13 +2309,16 @@ void CaptureAceIndexedWorldResources(DrawCapture& capture, const NeoGraphics::Fi
 
 void CaptureAceCompactWorldResources(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
                                      const std::array<uint32_t, 4>& args,
-                                     std::span<const PriorWrite> earlier, TextureCaptureBudget& budget) {
+                                     std::span<const PriorWrite> earlier, TextureCaptureBudget& budget,
+                                     bool capture_9546 = false) {
 	constexpr auto Gs = Pm4::SPI_SHADER_USER_DATA_GS_0;
 	constexpr auto Ps = Pm4::SPI_SHADER_USER_DATA_PS_0;
 	constexpr size_t CompactBlockWords = 16;
+	constexpr size_t CompactMaxWords = 2 * CompactBlockWords;
 	const auto [count, instances, first_vertex, first_instance] = args;
 	const auto selector = draw.shader.Value(Gs + 10u).value_or(0u);
-	if (count == 0u || count > CompactBlockWords || instances != 1u || first_vertex != 0u || first_instance != 0u ||
+	if (count > CompactMaxWords || instances != 1u ||
+	    first_vertex != 0u || first_instance != 0u ||
 	    (selector & 0xf8000000u) != 0x18000000u || draw.location.header != 0xc0032400u || draw.indices ||
 	    draw.primitive_type != 1u || draw.initiator != 2u || draw.shader_stages != 0x82030u ||
 	    draw.context.Value(Pm4::CB_TARGET_MASK) != 0x0003ffffu ||
@@ -2228,8 +2331,8 @@ void CaptureAceCompactWorldResources(DrawCapture& capture, const NeoGraphics::Fi
 	if (global == 0u || scene == 0u || local == 0u) {
 		return;
 	}
-	capture.Manifest().Printf("5AAF/0D45 inputs before replay. Match arena and compact bytes to the ordered ACE writers.\n");
-	CaptureMrtResources(capture, draw, earlier, false);
+	capture.Manifest().Printf("%s inputs before replay. Match arena and compact bytes to the ordered ACE writers.\n",
+	                          capture_9546 ? "9546/2120" : "5AAF/0D45");
 	const auto read = [&](std::string_view name, uint64_t address, auto& data) {
 		return ReadFiveTargetInput(capture, name, address, std::as_writable_bytes(std::span(data)), earlier);
 	};
@@ -2245,6 +2348,17 @@ void CaptureAceCompactWorldResources(DrawCapture& capture, const NeoGraphics::Fi
 			                     offset, std::span(data).first(size), earlier);
 		}
 	};
+	ShaderBufferResource arena {}, table {}, compact {};
+	std::array<uint32_t, 1> token {};
+	const bool have_arena = view("ace-compact-arena-vsharp.bin", scene, 0x560u, arena);
+	const auto token_offset = (selector << 2u) & 0x1ffffffcu;
+	const bool have_token = have_arena && arena.Stride() == 1u && arena.fields[3] == 0x30005004u &&
+	    ReadFiveTargetBuffer(capture, "ace-compact-token.bin", arena, token_offset,
+	                         std::as_writable_bytes(std::span(token)), earlier);
+	if (count == 0u) {
+		return;
+	}
+	CaptureMrtResources(capture, draw, earlier, false);
 	ShaderBufferResource scene_constants {};
 	std::array<uint32_t, 1> texture_mode {}, compact_index {};
 	bool have_texture_mode = false;
@@ -2278,24 +2392,58 @@ void CaptureAceCompactWorldResources(DrawCapture& capture, const NeoGraphics::Fi
 		buffer_windows("ace-compact-sampler", samplers, windows);
 	}
 
-	ShaderBufferResource arena {}, table {}, compact {};
-	std::array<uint32_t, 1> token {};
-	const bool have_arena = view("ace-compact-arena-vsharp.bin", scene, 0x560u, arena);
 	const bool have_table = view("ace-compact-global-table-vsharp.bin", global, 0x20u, table);
-	const auto token_offset = (selector << 2u) & 0x1ffffffcu;
-	if (have_arena && arena.Stride() == 1u && arena.fields[3] == 0x30005004u &&
-	    ReadFiveTargetBuffer(capture, "ace-compact-token.bin", arena, token_offset,
-	                         std::as_writable_bytes(std::span(token)), earlier) &&
+	if (have_token &&
 	    (token[0] & ~0x7fffu) == 0x80000000u && have_table && have_compact_index &&
 	    table.Stride() == 16u && table.fields[3] == 0x5204u && compact_index[0] < table.NumRecords() &&
 	    ReadFiveTargetBuffer(capture, "ace-compact-list-vsharp.bin", table, uint64_t {compact_index[0]} * 16u,
 	                         std::as_writable_bytes(std::span(&compact, 1u)), earlier) &&
-	    compact.Stride() == 4u && compact.fields[3] == 0x5204u) {
+	    compact.Stride() == 4u &&
+	    (compact.fields[3] == 0x5204u ||
+	     (compact.fields[3] == 0x14204u && (capture_9546 || compact.NumRecords() == 0x40000u)))) {
 		// The measured mode checks only one contiguous run of DWORDs in the selected block.
 		const auto offset = uint64_t {token[0] & 0x7fffu} * CompactBlockWords * sizeof(uint32_t);
-		std::array<uint32_t, CompactBlockWords> words {};
+		std::array<uint32_t, CompactMaxWords> words {};
 		ReadFiveTargetBuffer(capture, "ace-compact-list-before.bin", compact, offset,
 		                     std::as_writable_bytes(std::span(words).first(count)), earlier);
+	}
+
+	if (capture_9546) {
+		ShaderBufferResource draw_textures {};
+		const auto material = draw.shader.Value(Gs + 11u);
+		std::array<uint32_t, 1> slot {};
+		if (have_arena && arena.Stride() == 1u && arena.fields[3] == 0x30005004u && material &&
+		    ReadFiveTargetBuffer(capture, "9546-gs-atlas-slot.bin", arena, uint64_t {*material} + 4u,
+		                         std::as_writable_bytes(std::span(slot)), earlier) &&
+		    view("9546-gs-textures-vsharp.bin", global, 0x10u, draw_textures) &&
+		    draw_textures.Stride() == 32u && draw_textures.fields[3] == 0x5204u &&
+		    slot[0] < draw_textures.NumRecords()) {
+			ShaderTextureResource texture {};
+			if (ReadFiveTargetBuffer(capture, "9546-gs-atlas-tsharp.bin", draw_textures, uint64_t {slot[0]} * 32u,
+			                         std::as_writable_bytes(std::span(texture.fields)), earlier)) {
+				const auto width = uint32_t {texture.Width5()} + 1u;
+				if (texture.Type() == Prospero::ImageType::kColor1D &&
+				    texture.TileMode() == Prospero::TileMode::kLinear &&
+				    (texture.Format() == Prospero::BufferFormat::k8_8_8_8Srgb ||
+				     texture.Format() == Prospero::BufferFormat::k8_8_8_8UNorm) && width <= 4096u &&
+				    texture.Height5() == 0u && texture.BaseLevel() == 0u && texture.LastLevel() == 0u &&
+				    texture.MaxMip() == 0u && texture.fields[4] == 0u && texture.ArrayPitch() == 0u &&
+				    texture.BCSwizzle() == 0u && !texture.MetaCompress() && !texture.WriteCompress() &&
+				    texture.MetaAddr() == 0u) {
+					TileSizeAlign size {};
+					TileGetTextureSize(texture.Format(), width, 1u, 1u, texture.TileMode(), &size, nullptr, nullptr);
+					constexpr size_t Limit = 0x5000u;
+					if (size.size != 0u && size.size <= Limit && size.size <= budget.remaining &&
+					    size.align != 0u && texture.Base40() % size.align == 0u) {
+						std::vector<std::byte> backing(size.size);
+						if (ReadFiveTargetInput(capture, "9546-gs-atlas-before.storage.bin", texture.Base40(),
+						                        backing, earlier, Limit)) {
+							budget.remaining -= backing.size();
+						}
+					}
+				}
+			}
+		}
 	}
 
 	std::array<std::byte, 0x98> local_root {};
@@ -2331,7 +2479,9 @@ void CaptureAceCompactWorldResources(DrawCapture& capture, const NeoGraphics::Fi
 	std::array<uint32_t, 2> parameters {};
 	if (read("ace-compact-ps-parameter-pointer.bin", UserPointer(draw, Ps + 6u), parameters)) {
 		const auto address = NeoPm4::DecodeAddress(parameters[0], parameters[1]);
-		for (const auto offset: {0x2cu, 0x30u, 0x34u, 0x3cu, 0x40u, 0x88u}) {
+		const auto offsets = capture_9546 ? std::array {0x24u, 0x28u, 0x2cu, 0x34u, 0x38u, 0x88u}
+		                                  : std::array {0x2cu, 0x30u, 0x34u, 0x3cu, 0x40u, 0x88u};
+		for (const auto offset: offsets) {
 			std::array<uint32_t, 1> value {};
 			read(fmt::format("ace-compact-ps-parameter-{:04x}.bin", offset), AddOffset(address, offset), value);
 		}
@@ -2352,8 +2502,10 @@ void CaptureAceAtlasWorldResources(DrawCapture& capture, const NeoGraphics::Firs
 	const auto selector = draw.shader.Value(Gs + 10u).value_or(0u);
 	const auto mode = selector & 0xf8000000u;
 	const bool selector_zero = draw.shader.Value(Gs + 10u) == 0u;
+	const bool folded_eight = mode == 0x58000000u && args == std::array {2u, 1u, 0u, 0u};
 	const auto material = draw.shader.Value(Gs + 11u);
-	if (args != std::array {1u, 1u, 0u, 0u} || (!selector_zero && mode != 0x18000000u && mode != 0x38000000u) ||
+	if ((!folded_eight && (args != std::array {1u, 1u, 0u, 0u} ||
+	                      (!selector_zero && mode != 0x18000000u && mode != 0x38000000u))) ||
 	    !material || draw.shader.Value(Ps + 11u) != material || draw.location.header != 0xc0032400u ||
 	    draw.indices || draw.primitive_type != 1u || draw.initiator != 2u || draw.shader_stages != 0x82030u ||
 	    draw.gs.rsrc1 != 0x022c028du || draw.gs.rsrc2 != 0x00090018u || draw.ps.rsrc1 != 0x022c0249u ||
@@ -2422,23 +2574,27 @@ void CaptureAceAtlasWorldResources(DrawCapture& capture, const NeoGraphics::Firs
 	                        ReadFiveTargetBuffer(capture, "ace-93f3-arena-token.bin", arena, token_offset,
 	                                             std::as_writable_bytes(std::span(token)), earlier);
 	const bool checked_token = have_token && (token[0] & 0x7fffu) != 0x7fffu &&
-	    (mode == 0x18000000u ? (token[0] & ~0x7fffu) == 0x80000000u : token[0] >> 15u == 1u);
+	    (mode == 0x18000000u ? (token[0] & ~0x7fffu) == 0x80000000u : token[0] >> 15u == (folded_eight ? 8u : 1u));
 	ShaderBufferResource list {};
 	if (checked_token && have_compact_index && typed(tables, 16u, 0x5204u) &&
 	    compact_index[0] < tables.NumRecords() &&
 	    ReadFiveTargetBuffer(capture, "ace-93f3-list-vsharp.bin", tables, uint64_t {compact_index[0]} * 16u,
 	                         std::as_writable_bytes(std::span(&list, 1u)), earlier) &&
 	    IsPointBuffer(list) && list.Stride() == 4u && (list.fields[3] == 0x5204u || list.fields[3] == 0x14204u)) {
-		std::array<uint32_t, 1> entry {};
+		std::array<uint32_t, 8> entries {};
 		const auto offset = uint64_t {token[0] & 0x7fffu} * 16u * sizeof(uint32_t);
 		ReadFiveTargetBuffer(capture, "ace-93f3-list-before.bin", list, offset,
-		                     std::as_writable_bytes(std::span(entry)), earlier);
+		                     std::as_writable_bytes(std::span(entries).first(folded_eight ? 8u : 1u)), earlier);
 	}
 
 	std::array<uint32_t, 2> parameter_pointer {};
 	std::array<uint32_t, 0xe8u / sizeof(uint32_t)> parameter_words {};
 	const bool have_parameters = read("ace-93f3-parameter-pointer.bin", parameters, parameter_pointer) &&
 	    read("ace-93f3-parameter-0024.bin", AddOffset(NeoPm4::DecodeAddress(parameter_pointer[0], parameter_pointer[1]), 0x24u), parameter_words);
+	std::array<uint32_t, 2> gs_parameter_pointer {};
+	std::array<uint32_t, 1> gs_uv_mode {};
+	const bool have_gs_uv_mode = read("ace-93f3-gs-parameter-pointer.bin", AddOffset(parameters, 8u), gs_parameter_pointer) &&
+	    read("ace-93f3-gs-uv-mode.bin", AddOffset(NeoPm4::DecodeAddress(gs_parameter_pointer[0], gs_parameter_pointer[1]), 0x24u), gs_uv_mode);
 	const bool samples_gradient = have_parameters && (parameter_words[(0xd8u - 0x24u) / 4u] & 0x7fffffffu) != 0u &&
 	    (parameter_words[(0xc8u - 0x24u) / 4u] != 0x41c00000u || parameter_words[(0xccu - 0x24u) / 4u] != 0x41c00000u);
 	const auto shadow_offset = (texture_mode[0] & 1u) != 0u ? 0xe70u : 0xe90u;
@@ -2515,8 +2671,8 @@ void CaptureAceAtlasWorldResources(DrawCapture& capture, const NeoGraphics::Firs
 		                         std::as_writable_bytes(std::span(entity)), earlier) &&
 		    ReadFiveTargetBuffer(capture, "ace-93f3-entity-value.bin", entities, uint64_t {entity[0]} * 48u + 4u,
 		                         std::as_writable_bytes(std::span(uv_row)), earlier)) {
-			const auto component = std::bit_cast<float>(parameter_words[0]);
-			if (have_parameters && component >= 0.f && component < 4.f) {
+			const auto component = std::bit_cast<float>(gs_uv_mode[0]);
+			if (have_gs_uv_mode && component >= 0.f && component < 4.f) {
 				const auto offset = uint64_t {uv_row[0] >> 16u} * 96u + static_cast<uint32_t>(component) * 12u;
 				std::array<std::byte, 12> uv {};
 				ReadFiveTargetBuffer(capture, "ace-93f3-gs-uv-first.bin", coefficients, offset, uv, earlier);
@@ -2625,7 +2781,19 @@ void CaptureAceGroupedWorldResources(DrawCapture& capture, const NeoGraphics::Fi
 	} else {
 		backing("ace-grouped-gs-instances", instance_table, 16u, 0x5204u, 0x40000u);
 		backing("ace-grouped-gs-mesh", mesh, 1u, 0x30005004u, 0x40000u);
-		backing("ace-grouped-gs-list", remap, 4u, 0x5204u, 0x2000u);
+		if (!dd03 && have_tag && (tag & 0x7fffu) == 0x7fffu && active >= 3u &&
+		    active <= 0x1ff6u / 16u && count == (active + 1u) / 2u &&
+		    IsPointBuffer(remap) && remap.Stride() == 4u && remap.fields[3] == 0x5204u &&
+		    remap.NumRecords() == instance_table.NumRecords() && remap.NumRecords() <= 0x2000u &&
+		    remap.NumRecords() > (active - 1u) * 16u) {
+			const auto bytes = std::min(remap.NumRecords(), active * 16u) * sizeof(uint32_t);
+			capture.Manifest().Printf("GS907E %u-point remap snapshot requires a matching ordered ACE writer\n", count);
+			std::vector<std::byte> prefix(bytes);
+			ReadFiveTargetBuffer(capture, "ace-grouped-gs-list-before.prefix.bin", remap, 0u,
+			                     prefix, earlier, bytes);
+		} else {
+			backing("ace-grouped-gs-list", remap, 4u, 0x5204u, 0x2000u);
+		}
 	}
 	ShaderBufferResource material {};
 	const auto pixel_scene = UserPointer(draw, Ps + 2u);
@@ -2732,8 +2900,8 @@ void CaptureAceGroupedWorldResources(DrawCapture& capture, const NeoGraphics::Fi
 			}
 		}
 	}
-	if (count == 1u && (active == 1u || active == 2u)) {
-		CaptureAceGroupedSelectedResources(capture, draw, instance_table, material, dd03, earlier, budget);
+	if (count == 1u && (dd03 ? active == 1u || active == 2u : have_tag && (tag == 0xffffu || tag == 0x17fffu))) {
+		CaptureAceGroupedSelectedResources(capture, draw, instance_table, mesh, remap, material, active, dd03, earlier, budget);
 	}
 }
 
@@ -2813,20 +2981,26 @@ DescribeFiveTargetMaterialMips(const ShaderTextureResource& texture) {
 	    Profile {169u, TileMode::kStandard64KB, 2048u, 2048u, 2u, 9u, 0x30000u},
 	    Profile {169u, TileMode::kStandard64KB, 2048u, 4096u, 3u, 9u, 0x30000u},
 	    Profile {169u, TileMode::kStandard64KB, 4096u, 4096u, 2u, 10u, 0xb0000u},
+	    Profile {169u, TileMode::kStandard64KB, 4096u, 4096u, 3u, 10u, 0x30000u},
 	    Profile {169u, TileMode::kStandard64KB, 1024u, 2048u, 2u, 8u, 0x30000u},
 	    Profile {170u, TileMode::kStandard64KB, 1024u, 2048u, 2u, 8u, 0x30000u},
 	    Profile {169u, TileMode::kStandard64KB, 1024u, 2048u, 3u, 8u, 0x10000u},
+	    Profile {170u, TileMode::kStandard64KB, 1024u, 2048u, 3u, 8u, 0x10000u},
 	    Profile {177u, TileMode::kStandard4KB, 512u, 512u, 1u, 7u, 0x16000u},
+	    Profile {177u, TileMode::kStandard4KB, 512u, 512u, 3u, 7u, 0x2000u},
 	    Profile {177u, TileMode::kStandard4KB, 512u, 1024u, 3u, 7u, 0x3000u},
 	    Profile {177u, TileMode::kStandard64KB, 1024u, 1024u, 3u, 8u, 0x10000u},
+	    Profile {181u, TileMode::kStandard4KB, 512u, 512u, 3u, 7u, 0x2000u},
 	    Profile {181u, TileMode::kStandard4KB, 1024u, 512u, 3u, 7u, 0x4000u},
 	    Profile {181u, TileMode::kStandard4KB, 512u, 1024u, 3u, 7u, 0x3000u},
 	    Profile {181u, TileMode::kStandard64KB, 1024u, 1024u, 1u, 8u, 0x60000u},
 	    Profile {181u, TileMode::kStandard64KB, 1024u, 1024u, 3u, 8u, 0x10000u},
+	    Profile {181u, TileMode::kStandard64KB, 2048u, 2048u, 3u, 9u, 0x20000u},
 	    Profile {182u, TileMode::kStandard4KB, 256u, 256u, 1u, 6u, 0x6000u},
 	    Profile {182u, TileMode::kStandard4KB, 512u, 512u, 1u, 7u, 0x16000u},
 	    Profile {182u, TileMode::kStandard4KB, 512u, 512u, 2u, 7u, 0x6000u},
 	    Profile {182u, TileMode::kStandard4KB, 512u, 512u, 3u, 7u, 0x2000u},
+	    Profile {182u, TileMode::kStandard4KB, 512u, 1024u, 2u, 7u, 0xb000u},
 	    Profile {182u, TileMode::kStandard4KB, 512u, 1024u, 3u, 7u, 0x3000u},
 	    Profile {182u, TileMode::kStandard64KB, 1024u, 1024u, 1u, 8u, 0x60000u},
 	    Profile {182u, TileMode::kStandard64KB, 1024u, 1024u, 3u, 8u, 0x10000u},
@@ -2916,20 +3090,66 @@ void CaptureFiveTargetTextureBacking(DrawCapture& capture, const std::string& ro
 
 void CaptureAceGroupedSelectedResources(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
                                         const ShaderBufferResource& instance_table,
-                                        const ShaderBufferResource& pixel_material, bool dd03,
+                                        const ShaderBufferResource& mesh,
+                                        const ShaderBufferResource& remap,
+                                        const ShaderBufferResource& pixel_material, uint32_t active, bool dd03,
                                         std::span<const PriorWrite> earlier, TextureCaptureBudget& budget) {
 	const auto typed = [](const ShaderBufferResource& view, uint32_t stride) {
 		return IsPointBuffer(view) && view.Stride() == stride && view.fields[3] == 0x5204u;
 	};
 	std::array<std::array<uint32_t, 4>, 32> rows {};
 	const auto count = instance_table.NumRecords();
-	if (!typed(instance_table, 16u) || count == 0u || count > rows.size() || !typed(pixel_material, 4u) ||
-	    !ReadFiveTargetBuffer(capture, "ace-grouped-gs-instances-selected-input.bin", instance_table, 0u,
-	                         std::as_writable_bytes(std::span(rows).first(count)), earlier)) {
+	if (!typed(instance_table, 16u) || count == 0u || !typed(pixel_material, 4u)) {
 		return;
 	}
+	size_t captured_rows = 0;
+	if (dd03) {
+		if (count > rows.size() ||
+		    !ReadFiveTargetBuffer(capture, "ace-grouped-gs-instances-selected-input.bin", instance_table, 0u,
+		                         std::as_writable_bytes(std::span(rows).first(count)), earlier)) {
+			return;
+		}
+		captured_rows = count;
+	} else {
+		// Each GS907E item uses one 64-lane mesh and up to sixteen remap
+		// records. Its first record also serves as that item's fallback.
+		constexpr std::array measured_mesh {0x80000001u, 32u, 64u};
+		std::array<uint32_t, measured_mesh.size()> header {};
+		std::array<uint32_t, 32> prefix {};
+		if (active == 0u || active > 2u || !IsPointBuffer(mesh) || mesh.Stride() != 1u || mesh.GetSize() != 0x120u ||
+		    mesh.fields[3] != 0x30005004u ||
+		    !ReadFiveTargetBuffer(capture, "ace-907e-gs-mesh-header.bin", mesh, 0u,
+		                         std::as_writable_bytes(std::span(header)), earlier) || header != measured_mesh ||
+		    !typed(remap, 4u) || remap.NumRecords() <= (active - 1u) * 16u) {
+			return;
+		}
+		const auto reached = std::span(prefix).first(std::min(remap.NumRecords(), active * 16u));
+		if (!ReadFiveTargetBuffer(capture, "ace-907e-gs-remap-before.prefix.bin", remap, 0u,
+		                         std::as_writable_bytes(reached), earlier)) {
+			return;
+		}
+		std::set<uint32_t> instances;
+		for (uint32_t item = 0; item < active; ++item) {
+			instances.insert(reached[item * 16u] & 0xffffu);
+		}
+		for (const auto token: reached) {
+			const auto candidate = token & 0xffffu;
+			if (candidate != 0xffffu) {
+				instances.insert(candidate);
+			}
+		}
+		for (const auto index: instances) {
+			if (index >= count ||
+			    !ReadFiveTargetBuffer(capture, fmt::format("ace-907e-gs-instance-{:04x}.bin", index),
+			                         instance_table, uint64_t {index} * instance_table.Stride(),
+			                         std::as_writable_bytes(std::span(rows[captured_rows])), earlier)) {
+				return;
+			}
+			++captured_rows;
+		}
+	}
 	std::set<uint32_t> ids {0u};
-	for (const auto& row: std::span(rows).first(count)) {
+	for (const auto& row: std::span(rows).first(captured_rows)) {
 		ids.insert(row[3] >> 16u);
 	}
 	constexpr auto Gs = Pm4::SPI_SHADER_USER_DATA_GS_0;
@@ -2944,14 +3164,15 @@ void CaptureAceGroupedSelectedResources(DrawCapture& capture, const NeoGraphics:
 	};
 	const auto pixel_texture = descriptor("ace-grouped-ps-global-0010-vsharp.bin", UserPointer(draw, Ps), 0x10u);
 	const auto pixel_object = descriptor("ace-grouped-ps-scene-0000-vsharp.bin", ps_scene, 0u);
-	ShaderBufferResource gs_material {}, gs_parameters {}, gs_object {};
+	const auto gs_object = gs_scene == ps_scene ? pixel_object
+	                                            : descriptor("ace-grouped-gs-scene-0000-vsharp.bin", gs_scene, 0u);
+	ShaderBufferResource gs_material {}, gs_parameters {};
 	if (dd03) {
 		gs_material = gs_scene == ps_scene ? pixel_material
 		                                  : descriptor("ace-grouped-gs-scene-00f0-vsharp.bin", gs_scene, 0xf0u);
-		gs_object = gs_scene == ps_scene ? pixel_object
-		                                : descriptor("ace-grouped-gs-scene-0000-vsharp.bin", gs_scene, 0u);
 		gs_parameters = descriptor("ace-grouped-gs-global-0020-vsharp.bin", UserPointer(draw, Gs), 0x20u);
-
+	}
+	{
 		const auto local = descriptor("ace-grouped-gs-local-0010-vsharp.bin", UserPointer(draw, Gs + 4u), 0x10u);
 		const auto entities = descriptor("ace-grouped-gs-scene-0590-vsharp.bin", gs_scene, 0x590u);
 		const auto config = descriptor("ace-grouped-gs-scene-01d0-vsharp.bin", gs_scene, 0x1d0u);
@@ -2980,7 +3201,7 @@ void CaptureAceGroupedSelectedResources(DrawCapture& capture, const NeoGraphics:
 		const auto normals = descriptor("ace-grouped-gs-scene-0080-vsharp.bin", gs_scene, 0x80u);
 		if (typed(normals, 48u) && normals.NumRecords() == 72u) {
 			std::set<uint32_t> normal_rows;
-			for (const auto& row: std::span(rows).first(count)) {
+			for (const auto& row: std::span(rows).first(captured_rows)) {
 				normal_rows.insert(((row[3] >> 8u) & 0xffu) % normals.NumRecords());
 			}
 			for (const auto index: normal_rows) {
@@ -3006,7 +3227,7 @@ void CaptureAceGroupedSelectedResources(DrawCapture& capture, const NeoGraphics:
 			ReadFiveTargetBuffer(capture, fmt::format("ace-grouped-ps-object-{:04x}-0024.bin", id),
 			                     pixel_object, row + 0x24u, values, earlier);
 		}
-		if (dd03 && typed(gs_object, 64u)) {
+		if (typed(gs_object, 64u)) {
 			std::array<std::byte, 16> values {};
 			const auto base = uint64_t {id} * gs_object.Stride();
 			ReadFiveTargetBuffer(capture, fmt::format("ace-grouped-gs-object-{:04x}-0000.bin", id),
@@ -3071,6 +3292,7 @@ struct FiveTargetProfiles {
 	bool ps81d2 = false;
 	bool psffd6 = false;
 	bool ps2d3f = false;
+	bool ps_e27b = false;
 };
 
 struct FiveTargetPixelArrays {
@@ -3139,6 +3361,9 @@ void CaptureFiveTargetPixelResources(DrawCapture& capture, const NeoGraphics::Fi
 		capture_windows("samplers", sampler, slot * 16u, 16u);
 	}
 	const auto state = scene_buffer(0x320u);
+	if (profile.ps_e27b) {
+		capture_windows("scene-0320", state, 4u, 4u);
+	}
 	constexpr std::array<std::pair<unsigned, unsigned>, 6> state_windows {{
 	    {0x94u, 0x30u}, {0xe8u, 4u}, {0x1d4u, 8u}, {0x1f8u, 4u}, {0x218u, 4u}, {0x224u, 4u},
 	}};
@@ -3161,7 +3386,7 @@ void CaptureFiveTargetPixelResources(DrawCapture& capture, const NeoGraphics::Fi
 	if (have_selector) {
 		manifest.Printf("%s captured scene selector 0x%08x bit0 %u\n",
 		                profile.psffd6 ? "PSFFD6" : profile.six_targets ? "PS3590" : profile.skinned ? "PS3A0B" :
-		                profile.ps81d2 ? "PS81D2" : profile.new_pixel ? "PS8403" : "PS317A",
+			                profile.ps81d2 ? "PS81D2" : profile.ps_e27b ? "PSE27B" : profile.new_pixel ? "PS8403" : "PS317A",
 		                branch[0], branch[0] & 1u);
 	}
 	// The inactive comparison view and the optional array remain descriptor-only.
@@ -3179,7 +3404,7 @@ void CaptureFiveTargetPixelResources(DrawCapture& capture, const NeoGraphics::Fi
 			continue;
 		}
 		const auto shadow_slot = (branch[0] & 1u) != 0 ? 0xe70u : 0xe90u;
-		if (wants_backing && (offset == 0x670u || (offset == 0xdf0u && (arrays.mask || arrays.second_mask)) ||
+		if (wants_backing && (offset == 0x670u || (offset == 0xdf0u && (arrays.mask || arrays.second_mask || profile.ps_e27b)) ||
 		                  (have_selector && offset == shadow_slot))) {
 			CaptureFiveTargetTextureBacking(capture, role, texture, earlier, budget);
 		}
@@ -3214,7 +3439,7 @@ void CaptureFiveTargetPixelResources(DrawCapture& capture, const NeoGraphics::Fi
 			ShaderTextureResource texture {};
 			const auto array_slot = (profile.new_pixel && !profile.psffd6) || profile.ps2d3f ? 0xcu : 0x10u;
 			if (read_window(name + "-tsharp.bin", textures, uint64_t {index[0]} * 32u, texture.fields) &&
-			    wants_backing && (offset != array_slot || arrays.material || arrays.second_material)) {
+			    wants_backing && (offset != array_slot || arrays.material || arrays.second_material || profile.ps_e27b)) {
 				CaptureFiveTargetTextureBacking(capture, name, texture, earlier, budget, true);
 			}
 		}
@@ -3224,6 +3449,14 @@ void CaptureFiveTargetPixelResources(DrawCapture& capture, const NeoGraphics::Fi
 	const auto scalars = descriptor(frame, frame_va, have_frame, "frame", 0x10u);
 	capture_windows("frame-0010", scalars, 0u, 4u);
 	capture_windows("frame-0010", scalars, 0xcu, 4u);
+	if (profile.ps_e27b) {
+		capture_windows("frame-0000", descriptor(frame, frame_va, have_frame, "frame", 0u), 0u, 4u);
+		std::array<uint32_t, 1> entity {}, flags {};
+		if (read_window("gx-e27b-alpha-entity-before.bin", scalars, 0x14u, entity) &&
+		    read_window("gx-e27b-alpha-row-before.bin", scene_buffer(0x590u), uint64_t {entity[0]} * 48u + 0xcu, flags)) {
+			capture_windows("e27b-alpha-attribute", scene_buffer(0xe0u), (flags[0] >> 16u) * 32u + 0x18u, 4u);
+		}
+	}
 	const auto coeff_slot = profile.skinned ? 0x50u : 0x30u;
 	const auto coeff_role = fmt::format("frame-{:04x}", coeff_slot);
 	const auto coeffs = descriptor(frame, frame_va, have_frame, "frame", coeff_slot);
@@ -3584,6 +3817,97 @@ void CaptureFiveTargetGeometryResources(DrawCapture& capture, const NeoGraphics:
 	}
 }
 
+void CapturePaletteColorPixelResources(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
+                                       std::span<const PriorWrite> earlier, TextureCaptureBudget& budget,
+                                       FiveTargetPixelArrays arrays) {
+	constexpr auto Ps = Pm4::SPI_SHADER_USER_DATA_PS_0;
+	const auto global = UserPointer(draw, Ps);
+	const auto scene = UserPointer(draw, Ps + 2u);
+	const auto local = UserPointer(draw, Ps + 4u);
+	const auto read = [&](std::string_view name, uint64_t address, auto& data) {
+		return ReadFiveTargetInput(capture, name, address, std::as_writable_bytes(std::span(data)), earlier);
+	};
+	const auto view = [&](std::string_view role, uint64_t root, uint32_t offset) {
+		ShaderBufferResource descriptor {};
+		if (!read(fmt::format("gx-5c68-{}-{:04x}-vsharp.bin", role, offset), AddOffset(root, offset),
+		          descriptor.fields)) {
+			return ShaderBufferResource {};
+		}
+		return descriptor;
+	};
+	const auto window = [&](std::string_view name, const ShaderBufferResource& descriptor, uint64_t offset,
+	                        auto& data) {
+		return ReadFiveTargetBuffer(capture, name, descriptor, offset, std::as_writable_bytes(std::span(data)),
+		                            earlier);
+	};
+	using Window = std::pair<uint32_t, uint32_t>;
+	const auto windows = [&](std::string_view role, const ShaderBufferResource& descriptor,
+	                         std::span<const Window> ranges) {
+		std::array<std::byte, 0x64> bytes {};
+		for (const auto [offset, size]: ranges) {
+			ReadFiveTargetBuffer(capture, fmt::format("gx-5c68-{}-{:04x}-before.bin", role, offset),
+			                     descriptor, offset, std::span(bytes).first(size), earlier);
+		}
+	};
+	const auto scalars = view("local", local, 0x10u);
+	constexpr std::array scalar_windows {Window {0u, 4u}, Window {0xcu, 4u}, Window {0x14u, 4u}};
+	windows("local-0010", scalars, scalar_windows);
+	const auto scale = view("local", local, 0x30u);
+	constexpr std::array scale_windows {Window {0x10u, 0x24u}, Window {0x44u, 0x10u}};
+	windows("local-0030", scale, scale_windows);
+	std::array<uint32_t, 2> frame {};
+	if (read("gx-5c68-frame-pointer.bin", AddOffset(local, 0x50u), frame) && frame[1] <= 0xffffu) {
+		std::array<uint32_t, 2> constants {};
+		read("gx-5c68-frame-00c0-before.bin", AddOffset(NeoPm4::DecodeAddress(frame[0], frame[1]), 0xc0u),
+		     constants);
+	}
+
+	const auto state = view("scene", scene, 0x320u);
+	constexpr std::array state_windows {Window {0xe8u, 4u}, Window {0x160u, 4u}, Window {0x180u, 32u},
+	                                   Window {0x1f8u, 4u}, Window {0x218u, 16u}, Window {0x2fcu, 0x64u}};
+	windows("scene-0320", state, state_windows);
+	const auto lighting = view("scene", scene, 0x370u);
+	constexpr std::array lighting_windows {Window {0x130u, 0x18u}, Window {0x5f0u, 4u},
+	                                      Window {0x620u, 4u}, Window {0x6c0u, 8u}};
+	windows("scene-0370", lighting, lighting_windows);
+	for (const auto offset: {0x670u, 0xa90u, 0xad0u, 0xdf0u}) {
+		ShaderTextureResource texture {};
+		const auto role = fmt::format("gx-5c68-scene-{:04x}", offset);
+		if (read(role + "-tsharp.bin", AddOffset(scene, offset), texture.fields) &&
+		    (offset != 0xdf0u || arrays.mask)) {
+			CaptureFiveTargetTextureBacking(capture, role, texture, earlier, budget);
+		}
+	}
+	const auto samplers = view("global", global, 0u);
+	if (samplers.Stride() == 16u) {
+		for (const auto slot: {0x40u, 0x42u, 0x43u, 0x4bu, 0x52u}) {
+			std::array<uint32_t, 4> sampler {};
+			if (slot < samplers.NumRecords()) {
+				window(fmt::format("gx-5c68-sampler-{:04x}-before.bin", slot), samplers, slot * 16u, sampler);
+			}
+		}
+	}
+	const auto materials = view("scene", scene, 0x560u);
+	const auto textures = view("global", global, 0x10u);
+	const auto material = draw.shader.Value(Ps + 11u);
+	std::array<uint32_t, 6> slots {};
+	if (!material || materials.Stride() != 1u || materials.fields[3] != 0x30005004u ||
+	    !window("gx-5c68-material-row-before.bin", materials, *material, slots) ||
+	    textures.Stride() != 32u || textures.fields[3] != 0x5204u) {
+		return;
+	}
+	for (const auto offset: {0u, 4u, 0xcu, 0x10u, 0x14u}) {
+		const auto slot = slots[offset / 4u];
+		ShaderTextureResource texture {};
+		const auto role = fmt::format("gx-5c68-material-{:04x}-slot-{:05x}", offset, slot);
+		if (slot < textures.NumRecords() &&
+		    window(role + "-tsharp.bin", textures, uint64_t {slot} * 32u, texture.fields) &&
+		    (offset != 0xcu || arrays.material)) {
+			CaptureFiveTargetTextureBacking(capture, role, texture, earlier, budget, true);
+		}
+	}
+}
+
 void CaptureFiveTargetDepthResources(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
                                      uint64_t gs_hash, uint64_t ps_hash,
                                      std::span<const PriorWrite> earlier, TextureCaptureBudget& budget,
@@ -3597,9 +3921,13 @@ void CaptureFiveTargetDepthResources(DrawCapture& capture, const NeoGraphics::Fi
 	const bool psffd6 = ps_hash == 0xffd6220c2f6cc3f8ull;
 	const bool six_targets = ps_hash == 0x3590e9cae3667829ull || psffd6;
 	const bool ps81d2 = ps_hash == 0x81d2bc6af84295e6ull;
+	const bool ps_e27b = ps_hash == 0xe27bcc1c18ec99acull;
+	const bool palette_color = ps_hash == NeoWorldMrt::PaletteColorDiagnosticPsHash &&
+	    ((direct_palette && gs_hash == NeoWorldMrt::PaletteColorDiagnosticGsHash) ||
+	     (indirect && gs_hash == IndirectPaletteColorGeometry));
 	const FiveTargetProfiles profile {live_pair, indirect,
-	                                  six_targets || live_pair || ps81d2 || ps_hash == 0x8403aafa7d30950dull,
-	                                  six_targets, direct_palette, ps81d2, psffd6, ps2d3f};
+	                                  six_targets || live_pair || ps81d2 || palette_color || ps_e27b || ps_hash == 0x8403aafa7d30950dull,
+	                                  six_targets, direct_palette, ps81d2, psffd6, ps2d3f, ps_e27b};
 	constexpr uint64_t GuestAddressLimit = uint64_t {1} << 48u;
 	auto& manifest = capture.Manifest();
 	manifest.Printf(indirect ? "%s-target indirect draw. Resource bytes are from the completed cull checkpoint.\n"
@@ -3644,7 +3972,11 @@ void CaptureFiveTargetDepthResources(DrawCapture& capture, const NeoGraphics::Fi
 			}
 		}
 	}
-	CaptureFiveTargetPixelResources(capture, draw, earlier, profile, arrays, budget, draw_constants);
+	if (palette_color) {
+		CapturePaletteColorPixelResources(capture, draw, earlier, budget, arrays);
+	} else {
+		CaptureFiveTargetPixelResources(capture, draw, earlier, profile, arrays, budget, draw_constants);
+	}
 	std::vector<uint32_t> packed;
 	const auto low = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + 8u);
 	const auto high = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + 9u);
@@ -5019,6 +5351,232 @@ void CaptureWorld175dGeometry(DrawCapture& capture, const NeoGraphics::FirstDraw
 	}
 }
 
+void CaptureWorldEaf9Resources(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
+                               std::span<const PriorWrite> earlier, TextureCaptureBudget& budget) {
+	constexpr size_t MaxStreamBytes = 0x20000u;
+	const auto read = [&](std::string_view role, uint64_t address, auto data) {
+		return ReadFiveTargetInput(capture, role, address, std::as_writable_bytes(data), earlier);
+	};
+	const auto descriptor = [&](std::string_view role, uint64_t root, uint32_t offset) {
+		ShaderBufferResource view {};
+		read(role, AddOffset(root, offset), std::span(view.fields));
+		return view;
+	};
+	const auto buffer = [&](std::string_view role, const ShaderBufferResource& view, uint64_t offset, size_t bytes) {
+		if (!IsPointBuffer(view) || bytes == 0u || bytes > MaxStreamBytes || offset > view.GetSize() ||
+		    bytes > view.GetSize() - offset) {
+			return;
+		}
+		std::vector<std::byte> data(bytes);
+		ReadFiveTargetBuffer(capture, role, view, offset, data, earlier, MaxStreamBytes);
+	};
+	const auto global = SharedPointUserPointer(draw, 0u);
+	const auto scene = SharedPointUserPointer(draw, 2u);
+	const auto local = SharedPointUserPointer(draw, 4u);
+	const auto user6 = SharedPointUserPointer(draw, 6u);
+	const auto packed_low = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + 8u).value_or(0u);
+	const auto packed_high = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + 9u).value_or(0u);
+	const auto packed_address = (uint64_t {packed_high & 0xfffu} << 36u) | (uint64_t {packed_low} << 4u);
+	const auto packed_bytes = size_t {packed_high >> 12u} << 4u;
+	if (packed_bytes != 0u && packed_bytes <= MaxStreamBytes) {
+		std::vector<std::byte> data(packed_bytes);
+		ReadFiveTargetInput(capture, "eaf9-packed-before.bin", packed_address, data, earlier, MaxStreamBytes);
+	}
+	const auto mesh = descriptor("eaf9-mesh-vsharp.bin", local, 0x20u);
+	buffer("eaf9-mesh-before.bin", mesh, 0u, mesh.GetSize());
+	const auto scales = descriptor("eaf9-scale-vsharp.bin", local, 0x30u);
+	buffer("eaf9-scale-before.bin", scales, 0x44u, 8u);
+	const auto model = descriptor("eaf9-model-vsharp.bin", local, 0x40u);
+	buffer("eaf9-model-before.bin", model, 0u, 0x80u);
+
+	std::array<uint32_t, 4> frame {};
+	if (read("eaf9-frame-pointers.bin", AddOffset(local, 0x50u), std::span(frame))) {
+		std::array<std::byte, 0x80> matrices {};
+		const auto address = NeoPm4::DecodeAddress(frame[0], frame[1]);
+		read("eaf9-frame-matrices-before.bin", AddOffset(address, 0x160u), std::span(matrices));
+		read("c222-frame-before.bin", AddOffset(address, 0xc0u), std::span(matrices).first<8>());
+		read("eaf9-previous-frame-before.bin", NeoPm4::DecodeAddress(frame[2], frame[3]),
+		     std::span(matrices).first<16>());
+	}
+	std::array<uint32_t, 2> constants {};
+	if (read("eaf9-user06-pointer.bin", user6, std::span(constants))) {
+		std::array<std::byte, 0x30> values {};
+		read("eaf9-user06-before.bin", NeoPm4::DecodeAddress(constants[0], constants[1]), std::span(values));
+	}
+
+	const auto controls = descriptor("eaf9-controls-vsharp.bin", local, 0x10u);
+	std::array<uint32_t, 3> local_words {};
+	if (IsPointBuffer(controls) && ReadFiveTargetBuffer(capture, "eaf9-controls-before.bin", controls, 0xcu,
+	                           std::as_writable_bytes(std::span(local_words)), earlier)) {
+		const auto entities = descriptor("eaf9-entity-vsharp.bin", scene, 0x590u);
+		std::array<uint32_t, 1> entity {};
+		if (IsPointBuffer(entities) && ReadFiveTargetBuffer(capture, "eaf9-entity-before.bin", entities,
+		                           uint64_t {local_words[2]} * 48u, std::as_writable_bytes(std::span(entity)), earlier)) {
+			const auto lighting = descriptor("eaf9-lighting-vsharp.bin", scene, 0x490u);
+			buffer("eaf9-lighting-before.bin", lighting, uint64_t {entity[0] & 0xffffu} * 8u, 4u);
+		}
+	}
+	for (const auto [offset, bytes]: {std::pair {0x320u, 0x360u}, std::pair {0x370u, 0x6c8u}}) {
+		const auto role = fmt::format("c222-scene-{:04x}", offset);
+		const auto view = descriptor(role + "-vsharp.bin", scene, offset);
+		buffer(role + "-before.bin", view, 0u, bytes);
+	}
+	for (const auto offset: {0x670u, 0xa90u, 0xad0u}) {
+		const auto role = fmt::format("c222-scene-{:04x}", offset);
+		ShaderTextureResource texture {};
+		if (read(role + "-tsharp.bin", AddOffset(scene, offset), std::span(texture.fields))) {
+			CaptureFiveTargetTextureBacking(capture, role, texture, earlier, budget, true);
+		}
+	}
+	const auto arena = descriptor("eaf9-material-arena-vsharp.bin", scene, 0x560u);
+	const auto material = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + 11u);
+	const auto textures = descriptor("eaf9-texture-table-vsharp.bin", global, 0x10u);
+	std::array<uint32_t, 5> slots {};
+	if (material && IsPointBuffer(arena) && IsPointBuffer(textures) && textures.Stride() == 32u &&
+	    ReadFiveTargetBuffer(capture, "eaf9-material-before.bin", arena, *material,
+	                         std::as_writable_bytes(std::span(slots)), earlier)) {
+		std::set<uint32_t> unique(slots.begin(), slots.end());
+		for (const auto slot: unique) {
+			const auto role = fmt::format("eaf9-texture-{:05x}", slot);
+			ShaderTextureResource texture {};
+			if (!ReadFiveTargetBuffer(capture, role + "-tsharp.bin", textures, uint64_t {slot} * 32u,
+			                          std::as_writable_bytes(std::span(texture.fields)), earlier)) {
+				continue;
+			}
+			if (texture.Type() != Prospero::ImageType::kColor1D) {
+				CaptureFiveTargetTextureBacking(capture, role, texture, earlier, budget, true);
+				continue;
+			}
+			const auto width = uint32_t {texture.Width5()} + 1u;
+			TileTextureElementLayout elements {};
+			if (texture.TileMode() != Prospero::TileMode::kLinear || width > 4096u || texture.Height5() != 0u ||
+			    texture.BaseLevel() != 0u || texture.LastLevel() != 0u || texture.MaxMip() != 0u ||
+			    texture.fields[4] != 0u || texture.ArrayPitch() != 0u || texture.BCSwizzle() != 0u ||
+			    texture.MetaCompress() || texture.WriteCompress() || texture.MetaAddr() != 0u ||
+			    !TileGetTextureElementLayout(texture.Format(), elements) || elements.texel_width != 1u ||
+			    elements.texel_height != 1u) {
+				capture.Manifest().Printf("%s has no checked linear atlas layout\n", role.c_str());
+				continue;
+			}
+			TileSizeAlign size {};
+			TileGetTextureSize(texture.Format(), width, 1u, 1u, texture.TileMode(), &size, nullptr, nullptr);
+			if (size.size != 0u && size.align != 0u && texture.Base40() % size.align == 0u) {
+				const NeoDrawResources::IndexedTextureStorage storage {texture.Base40(), size.size,
+				                                                       uint64_t {width} * elements.bytes, size.align};
+				CaptureBoundedTextureBacking(capture, role.c_str(), storage, earlier, budget, 0x40000u);
+			}
+		}
+	}
+}
+
+void CaptureWorldE075Resources(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
+                               std::span<const PriorWrite> earlier, TextureCaptureBudget& budget,
+                               std::span<const uint32_t> clusters) {
+	const auto read = [&](std::string_view role, uint64_t address, auto words) {
+		return ReadFiveTargetInput(capture, role, address, std::as_writable_bytes(words), earlier);
+	};
+	const auto descriptor = [&](std::string_view role, uint64_t base, uint32_t offset) {
+		ShaderBufferResource view {};
+		read(role, AddOffset(base, offset), std::span(view.fields));
+		return view;
+	};
+	const auto window = [&](std::string_view role, const ShaderBufferResource& view, uint64_t offset, auto words) {
+		return ReadFiveTargetBuffer(capture, role, view, offset, std::as_writable_bytes(words), earlier);
+	};
+	const auto global = SharedPointUserPointer(draw, 0u);
+	const auto scene = SharedPointUserPointer(draw, 2u);
+	const auto local = SharedPointUserPointer(draw, 4u);
+	const auto user6 = SharedPointUserPointer(draw, 6u);
+	std::array<uint32_t, 0xeb0 / 4u> scene_table {};
+	read("e075-scene-before.bin", scene, std::span(scene_table));
+	std::array<uint32_t, 2> pointers {};
+	std::array<uint32_t, 0x13c / 4u> constants {};
+	std::span<const uint32_t> draw_constants;
+	if (read("e075-draw-pointer.bin", user6, std::span(pointers)) &&
+	    read("e075-draw-before.bin", NeoPm4::DecodeAddress(pointers[0], pointers[1]), std::span(constants))) {
+		draw_constants = constants;
+	}
+	if (read("e075-frame-pointer.bin", AddOffset(local, 0x50u), std::span(pointers))) {
+		std::array<uint32_t, 4> frame {};
+		read("1e5e-frame-00c0-before.bin", AddOffset(NeoPm4::DecodeAddress(pointers[0], pointers[1]), 0xc0u),
+		     std::span(frame));
+	}
+	const auto coeff = descriptor("1e5e-frame-coeff-vsharp.bin", local, 0x30u);
+	std::array<uint32_t, 0x54 / 4u> coeffs {};
+	window("1e5e-frame-coeff-before.bin", coeff, 0u, std::span(coeffs));
+	const auto samplers = descriptor("1e5e-sampler-table-vsharp.bin", global, 0u);
+	for (const auto offset: {0x420u, 0x430u, 0x4b0u, 0x520u}) {
+		std::array<uint32_t, 4> sampler {};
+		window(fmt::format("1e5e-sampler-{:04x}.bin", offset), samplers, offset, std::span(sampler));
+	}
+	for (const auto [offset, bytes]: {std::pair {0x290u, 8u}, std::pair {0x320u, 0x228u},
+	                                 std::pair {0x370u, 0x62cu}}) {
+		const auto role = fmt::format("1e5e-scene-{:04x}", offset);
+		const auto view = descriptor(role + "-vsharp.bin", scene, offset);
+		std::vector<std::byte> values(bytes);
+		ReadFiveTargetBuffer(capture, role + "-before.bin", view, 0u, values, earlier);
+	}
+	for (const auto offset: {0x670u, 0xdf0u, 0xe70u, 0xe90u}) {
+		const auto role = fmt::format("1e5e-scene-{:04x}", offset);
+		ShaderTextureResource texture {};
+		if (read(role + "-tsharp.bin", AddOffset(scene, offset), std::span(texture.fields))) {
+			CaptureFiveTargetTextureBacking(capture, role, texture, earlier, budget, true);
+		}
+	}
+	std::set<uint32_t> slots;
+	const auto materials = descriptor("e075-material-arena-vsharp.bin", scene, 0x560u);
+	const auto material = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_PS_0 + 11u);
+	std::array<uint32_t, 7> material_slots {};
+	if (material && window("e075-material-row-before.bin", materials, *material, std::span(material_slots))) {
+		slots.insert(material_slots.begin(), material_slots.end());
+	}
+	const auto entities = descriptor("1e5e-entity-vsharp.bin", scene, 0x590u);
+	const auto controls = descriptor("1e5e-entity-control-vsharp.bin", local, 0x10u);
+	std::array<uint32_t, 1> entity_control {};
+	window("1e5e-entity-control-0000-before.bin", controls, 0u, std::span(entity_control));
+	window("1e5e-entity-control-000c-before.bin", controls, 0xcu, std::span(entity_control));
+	std::array<uint32_t, 1> entity {}, tint_index {};
+	if (window("1e5e-entity-index-before.bin", controls, 0x14u, std::span(entity)) &&
+	    window("1e5e-entity-tint-index-before.bin", entities, uint64_t {entity[0]} * 48u + 0x10u,
+	           std::span(tint_index))) {
+		const auto tints = descriptor("1e5e-tint-table-vsharp.bin", scene, 0x2c0u);
+		std::array<uint32_t, 6> tint {};
+		if (window("1e5e-tint-row-before.bin", tints, uint64_t {tint_index[0] >> 16u} * 24u, std::span(tint)) &&
+		    (tint[3] & 0x80000000u) == 0u) {
+			slots.insert(tint[4]);
+			slots.insert(tint[5]);
+		}
+	}
+	const auto textures = descriptor("1e5e-texture-table-vsharp.bin", global, 0x10u);
+	for (const auto slot: slots) {
+		const auto role = fmt::format("1e5e-texture-{:05x}", slot);
+		ShaderTextureResource texture {};
+		if (window(role + "-tsharp.bin", textures, uint64_t {slot} * 32u, std::span(texture.fields))) {
+			CaptureFiveTargetTextureBacking(capture, role, texture, earlier, budget, true);
+		}
+	}
+	constexpr auto GsUser = Pm4::SPI_SHADER_USER_DATA_GS_0;
+	const auto low = draw.shader.Value(GsUser + 8u).value_or(0u);
+	const auto high = draw.shader.Value(GsUser + 9u).value_or(0u);
+	const auto address = (uint64_t {high & 0xfffu} << 36u) | (uint64_t {low} << 4u);
+	const auto bytes = size_t {high >> 12u} << 4u;
+	constexpr size_t MaxPacked = 0x20000u;
+	std::vector<uint32_t> packed;
+	if (bytes != 0u && bytes <= MaxPacked) {
+		packed.resize(bytes / 4u);
+		if (!ReadFiveTargetInput(capture, "e075-packed-before.bin", address,
+		                         std::as_writable_bytes(std::span(packed)), earlier, MaxPacked)) {
+			packed.clear();
+		}
+	}
+	std::vector<uint32_t> mesh_clusters(clusters.begin(), clusters.end());
+	for (auto& cluster: mesh_clusters) {
+		cluster &= 0xffffu;
+	}
+	const FiveTargetProfiles profile {.indirect = true, .new_pixel = true, .six_targets = true};
+	CaptureFiveTargetGeometryResources(capture, draw, earlier, profile, packed, mesh_clusters, draw_constants, budget);
+}
+
 void CaptureWorldE959Resources(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
                                std::span<const PriorWrite> earlier, TextureCaptureBudget& budget) {
 	constexpr size_t MaxStreamBytes = 0x90000u;
@@ -6200,6 +6758,252 @@ bool IsOffscreenColorCapture(const NeoGraphics::FirstDraw& draw, uint64_t gs, ui
 	       draw.context.Value(Pm4::SPI_PS_INPUT_ENA) == 0x302u && draw.context.Value(Pm4::SPI_PS_INPUT_ADDR) == 0x302u;
 }
 
+constexpr uint64_t Rg32StripGeometryHash = 0x2496e60c72d55b8full;
+constexpr uint64_t Rg32StripPixelHash = 0x6edd91698d261f5aull;
+constexpr size_t Rg32StripGeometryWords = 376u;
+constexpr size_t Rg32StripPixelWords = 108u;
+
+bool IsRg32InstancedStripCaptureState(const NeoGraphics::FirstDraw& draw) {
+	using namespace Pm4;
+	const auto& color = draw.color0;
+	const auto& ctx = draw.context;
+	return !draw.indices && draw.gs_back_program_guest_va == 0u && draw.location.header == 0xc0012d00u &&
+	       draw.vertex_count >= 3u && draw.vertex_count <= 512u &&
+	       draw.instance_count >= 1u && draw.instance_count <= 16384u &&
+	       draw.primitive_type == 6u && draw.initiator == 2u && draw.shader_stages == 0x02002000u &&
+	       draw.gs.rsrc1 == 0x622c01c4u && draw.gs.rsrc2 == 0x00030014u &&
+	       draw.ps.rsrc1 == 0x022c0082u && draw.ps.rsrc2 == 0x00000014u &&
+	       draw.uconfig.Value(GE_CNTL) == 0x8040u && draw.uconfig.Value(GE_USER_VGPR_EN) == 0u &&
+	       color.width == 2560u && color.height == 1440u && color.info == 0x1005042cu &&
+	       color.attrib == 0u && color.attrib2 == 0x027fc59fu && color.attrib3 == 0x4dc6c000u &&
+	       color.dcc_control == 0x00180028u && color.write_mask == 0xfu &&
+	       ctx.Value(CB_TARGET_MASK) == 0xfu && ctx.Value(CB_SHADER_MASK) == 3u &&
+	       ctx.Value(CB_COLOR0_VIEW) == 0u && ctx.Value(CB_BLEND0_CONTROL) == 0x20010001u &&
+	       ctx.Value(SPI_SHADER_COL_FORMAT) == 2u && ctx.Value(DB_SHADER_CONTROL) == 0x850u &&
+	       ctx.Value(SPI_PS_INPUT_ENA) == 0x702u && ctx.Value(SPI_PS_INPUT_ADDR) == 0x702u &&
+	       ctx.Value(SPI_PS_IN_CONTROL) == 2u && ctx.Value(SPI_PS_INPUT_CNTL_0) == 0u &&
+	       ctx.Value(SPI_PS_INPUT_CNTL_0 + 1u) == 0x400u;
+}
+
+bool Rg32StripOverlaps(uint64_t address, uint64_t bytes, NeoLutResources::Range other) {
+	return other.bytes != 0u && (address <= other.address ? other.address - address < bytes
+	                                                     : address - other.address < other.bytes);
+}
+
+// An unexecuted graphics prefix can contain draws or dispatches whose output spans the
+// generic rejection collector does not know. Only admit operations with a known write range.
+std::optional<NeoLutResources::Range> Rg32StripPrefixWrite(const NeoQueue::OrderedOperation& operation,
+                                                        std::span<const NeoLutResources::Range> writes) {
+	using namespace NeoQueue;
+	if (const auto* copy = std::get_if<DmaCopy>(&operation.value)) {
+		return NeoLutResources::Range {copy->destination, copy->bytes};
+	}
+	if (const auto* compute = std::get_if<DirectCompute>(&operation.value)) {
+		constexpr size_t ShaderBytes = NeoDccResources::ShaderDwords * sizeof(uint32_t);
+		if (compute->program_guest_va && compute->launch.initiator == NeoDccResources::Initiator &&
+		    compute->rsrc1 == 0x402c0041u && compute->rsrc2 == 0x90u && compute->rsrc3 == 0u &&
+		    compute->thread_registers == std::array<std::optional<uint32_t>, 3> {64u, 1u, 1u} &&
+		    std::ranges::none_of(compute->start, [](auto value) { return value.value_or(0u) != 0u; }) &&
+		    std::ranges::none_of(writes, [&](const auto& write) {
+			    return Rg32StripOverlaps(*compute->program_guest_va, ShaderBytes, write);
+		    })) {
+			const auto fill = NeoDccResources::Decode(*compute);
+			const auto shader = ShaderCopyGuestProgram(*compute->program_guest_va, NeoDccResources::ShaderDwords);
+			if (fill && shader && shader->hash == NeoDccResources::ShaderHash &&
+			    shader->type == Prospero::ShaderBinaryType::kCs && shader->scratch_size_dwords == 0u &&
+			    shader->words.size() == NeoDccResources::ShaderDwords) {
+				return fill->destination;
+			}
+		}
+		return std::nullopt;
+	}
+	if (const auto* release = std::get_if<Release>(&operation.value)) {
+		if (release->barrier.control != RenderCacheReleaseControl && (release->barrier.control & (1u << 21u)) == 0u) {
+			return NeoLutResources::Range {release->barrier.address, release->barrier.size};
+		}
+		return std::nullopt;
+	}
+	if (const auto* barrier = std::get_if<Barrier>(&operation.value)) {
+		if (barrier->kind == BarrierKind::Event || barrier->kind == BarrierKind::PfpSync ||
+		    (barrier->kind == BarrierKind::AcquireMemory && (barrier->actions & (1u << 15u)) == 0u &&
+		     barrier->control != HdrColorAcquireControl)) {
+			return NeoLutResources::Range {};
+		}
+	}
+	if (std::holds_alternative<Wait>(operation.value)) {
+		return NeoLutResources::Range {};
+	}
+	return std::nullopt;
+}
+
+void CaptureRg32InstancedStripAttachments(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
+                                        std::span<const NeoQueue::OrderedOperation> prefix) {
+	using namespace Pm4;
+	const auto& ctx = draw.context;
+	const auto base = [&](uint32_t low, uint32_t high) {
+		return NeoWorldMrt::Detail::Base(ctx, low, high);
+	};
+	const auto z = base(DB_Z_READ_BASE, DB_Z_READ_BASE_HI);
+	const auto s = base(DB_STENCIL_READ_BASE, DB_STENCIL_READ_BASE_HI);
+	const auto htile = base(DB_HTILE_DATA_BASE, DB_HTILE_DATA_BASE_HI);
+	const auto pitch = TileGetRenderTargetPitch(draw.color0.width, 8u);
+	TileSizeAlign color {}, dcc {}, depth {}, stencil {}, metadata {};
+	auto& manifest = capture.Manifest();
+	if (ctx.Value(DB_DEPTH_SIZE_XY) != 0x059f09ffu || ctx.Value(DB_DEPTH_VIEW) != 0u ||
+	    ctx.Value(DB_Z_INFO) != 0x22900983u || ctx.Value(DB_STENCIL_INFO) != 0x20000181u ||
+	    ctx.Value(DB_RENDER_CONTROL).value_or(0u) != 0u || ctx.Value(DB_DEPTH_CONTROL) != 0x00700767u ||
+	    ctx.Value(DB_STENCIL_CONTROL) != 0x00030030u || ctx.Value(DB_STENCILREFMASK) != 0x01ffff45u ||
+	    ctx.Value(DB_STENCILREFMASK_BF) != 0x01000045u ||
+	    z != base(DB_Z_WRITE_BASE, DB_Z_WRITE_BASE_HI) || s != base(DB_STENCIL_WRITE_BASE, DB_STENCIL_WRITE_BASE_HI) ||
+	    !TileGetRenderTargetSize(draw.color0.width, draw.color0.height, pitch, 8u, color) ||
+	    !TileGetDccSize(draw.color0.width, draw.color0.height, 1u, 8u, 1u, NeoWorldMrt::ColorTileMode, dcc) ||
+	    !TileGetDepthSize(draw.color0.width, draw.color0.height, Prospero::DepthFormat::kZ32F,
+	                      Prospero::StencilFormat::k8UInt, true, stencil, metadata, depth) ||
+	    color.size != 0x1cc0000u || dcc.size != 0x1e000u || depth.size != 0xf00000u ||
+	    stencil.size != 0x3c0000u || metadata.size != 0x48000u) {
+		manifest.Printf("RG32 strip has no checked color and DB backing layout\n");
+		return;
+	}
+	const std::array planes {
+	    std::tuple {"rg32-strip-cb0-before.storage.bin", draw.color0.base_guest_va, color},
+	    std::tuple {"rg32-strip-dcc-before.storage.bin", base(CB_COLOR0_DCC_BASE, CB_COLOR0_DCC_BASE_EXT), dcc},
+	    std::tuple {"rg32-strip-d32-before.storage.bin", z, depth},
+	    std::tuple {"rg32-strip-s8-before.storage.bin", s, stencil},
+	    std::tuple {"rg32-strip-htile-before.storage.bin", htile, metadata},
+	};
+	for (auto plane = planes.begin(); plane != planes.end(); ++plane) {
+		constexpr uint64_t Limit = uint64_t {1} << 48u;
+		const auto [role, address, layout] = *plane;
+		if (address == 0u || address >= Limit || layout.size > Limit - address || layout.align == 0u ||
+		    address % layout.align != 0u || !LibKernel::Memory::CheckGuestMemoryRange(address, layout.size, false) ||
+		    std::any_of(planes.begin(), plane, [&](const auto& other) {
+			    return Rg32StripOverlaps(address, layout.size, {std::get<1>(other), std::get<2>(other).size});
+		    })) {
+			manifest.Printf("%s has no checked disjoint guest backing at VA 0x%" PRIx64 "\n", role, address);
+			return;
+		}
+	}
+	std::vector<NeoLutResources::Range> writes;
+	for (const auto& operation: prefix) {
+		const auto write = Rg32StripPrefixWrite(operation, writes);
+		if (!write || std::ranges::any_of(planes, [&](const auto& plane) {
+			    return Rg32StripOverlaps(std::get<1>(plane), std::get<2>(plane).size, *write);
+		    })) {
+			manifest.Printf("RG32 strip attachment backing deferred until the writer at 0x%" PRIx64
+			                "+DWORD 0x%zx retires (opcode 0x%02x)\n",
+			                operation.location.buffer_guest_va, operation.location.dword_offset, operation.location.Opcode());
+			return;
+		}
+		if (write->bytes != 0u) {
+			writes.push_back(*write);
+		}
+	}
+	size_t budget = 0x2fe6000u;
+	bool complete = true;
+	for (const auto& [role, address, layout]: planes) {
+		complete = capture.ReadRange(role, address, layout.size, layout.size, &budget) && complete;
+	}
+	if (complete) {
+		manifest.Printf("RG32 strip saved full physical attachment backing with no overlapping queued writes\n");
+	}
+}
+
+void CaptureRg32InstancedStripInputs(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
+                                    std::span<const PriorWrite> earlier) {
+	constexpr size_t MaxVertexBytes = 64u * 1024u * 1024u;
+	constexpr uint32_t RowBytes = 0x150u;
+	using namespace Pm4;
+	auto& manifest = capture.Manifest();
+	manifest.Printf("2496/6EDD instanced strip inputs before submission. Recognized earlier writes may be incomplete.\n");
+	CaptureStencilPointTargets(capture, draw, earlier, false);
+
+	std::array<uint32_t, 10> users {};
+	for (uint32_t slot = 0; slot < users.size(); ++slot) {
+		const auto value = draw.shader.Value(SPI_SHADER_USER_DATA_GS_0 + slot);
+		if (!value || value != draw.shader.Value(SPI_SHADER_USER_DATA_PS_0 + slot)) {
+			manifest.Printf("RG32 strip user slot %u is absent or differs between stages\n", slot);
+			return;
+		}
+		users[slot] = *value;
+	}
+	capture.Write("rg32-strip-user-data.bin", 0, std::as_bytes(std::span(users)));
+	const auto scene = SharedPointUserPointer(draw, 2u);
+	const auto local = SharedPointUserPointer(draw, 4u);
+	const auto read = [&](std::string_view name, uint64_t address, auto words) {
+		return ReadFiveTargetInput(capture, name, address, std::as_writable_bytes(words), earlier);
+	};
+	const auto descriptor = [&](std::string_view name, uint64_t base, uint32_t offset) {
+		ShaderBufferResource result {};
+		read(name, AddOffset(base, offset), std::span(result.fields));
+		return result;
+	};
+
+	const auto pixel = descriptor("rg32-strip-scene-00d0-vsharp.bin", scene, 0xd0u);
+	const auto vertices = descriptor("rg32-strip-scene-00f0-vsharp.bin", scene, 0xf0u);
+	const auto objects = descriptor("rg32-strip-scene-0120-vsharp.bin", scene, 0x120u);
+	const auto rows = descriptor("rg32-strip-scene-0150-vsharp.bin", scene, 0x150u);
+	const auto state = descriptor("rg32-strip-local-0000-vsharp.bin", local, 0u);
+	std::array<std::byte, 4> scalar {};
+	ReadFiveTargetBuffer(capture, "rg32-strip-scene-00d0-05f0.bin", pixel, 0x5f0u, scalar, earlier);
+	ReadFiveTargetBuffer(capture, "rg32-strip-local-0000-0048.bin", state, 0x48u, scalar, earlier);
+
+	std::array<uint32_t, 2> child {};
+	if (read("rg32-strip-local-0010-pointer.bin", AddOffset(local, 0x10u), std::span(child))) {
+		const auto base = NeoPm4::DecodeAddress(child[0], child[1]);
+		std::array<uint32_t, 4> origin {};
+		std::array<uint32_t, 16> matrix {};
+		read("rg32-strip-child-00a0.bin", AddOffset(base, 0xa0u), std::span(origin));
+		read("rg32-strip-child-0160.bin", AddOffset(base, 0x160u), std::span(matrix));
+	}
+	ShaderTextureResource image {};
+	if (read("rg32-strip-scene-01f0-tsharp.bin", AddOffset(scene, 0x1f0u), std::span(image.fields))) {
+		TextureCaptureBudget texture_budget {MaxFiveTargetTextureBytes, {}};
+		if (image.Type() == Prospero::ImageType::kColor2D && !image.MsaaDepth()) {
+			CaptureFiveTargetTextureBacking(capture, "rg32-strip-scene-01f0", image, earlier, texture_budget);
+		}
+	}
+
+	std::array<uint32_t, (0x110u - 0x50u) / 4u> row {};
+	if (!ReadFiveTargetBuffer(capture, "rg32-strip-selected-row-0050-010f.bin", rows,
+	                          uint64_t {users[9]} * RowBytes + 0x50u,
+	                          std::as_writable_bytes(std::span(row)), earlier)) {
+		return;
+	}
+	const auto field = [&](uint32_t offset) { return row[(offset - 0x50u) / 4u]; };
+	const uint64_t object_offset = uint64_t {field(0x58u)} * 0xb0u;
+	std::array<std::byte, 0x30> object_values {};
+	ReadFiveTargetBuffer(capture, "rg32-strip-selected-object-0030-005f.bin", objects,
+	                     object_offset + 0x30u, object_values, earlier);
+	ReadFiveTargetBuffer(capture, "rg32-strip-selected-object-009c.bin", objects,
+	                     object_offset + 0x9cu, scalar, earlier);
+
+	// ISA +0x44..+0xc8 chooses a record count and byte base. Later vertex loads
+	// clamp the neighboring record indices to that count. Capture each complete
+	// 16-byte record for every submitted instance, including the last record.
+	const auto selector = users[6];
+	const auto records = (field(0x54u) >> (selector != 0u ? 24u : 16u)) & 0xffu;
+	const uint64_t base = selector != 0u
+	    ? uint64_t {field(0x7cu)} + uint64_t {field(0x80u)} * (selector - 1u)
+	    : field(0x6cu);
+	const uint64_t stride = 16u * records;
+	const uint64_t bytes = stride * draw.instance_count;
+	manifest.Printf("RG32 strip class %u selector 0x%08x constants 0x%08x/0x%08x "
+	                "vertices %u instances %u packed offset 0x%" PRIx64 " stride %" PRIu64
+	                " bytes %" PRIu64 "\n",
+	                users[9], selector, users[7], users[8], draw.vertex_count, draw.instance_count,
+	                base, stride, bytes);
+	if (!IsPointBuffer(vertices) || bytes == 0u || bytes > MaxVertexBytes ||
+	    base > UINT32_MAX || bytes > uint64_t {UINT32_MAX} + 1u - base ||
+	    base > vertices.GetSize() || bytes > vertices.GetSize() - base) {
+		manifest.Printf("RG32 strip has no bounded full packed instance window\n");
+		return;
+	}
+	size_t vertex_budget = MaxVertexBytes;
+	std::vector<std::byte> packed(bytes);
+	ReadFiveTargetBuffer(capture, "rg32-strip-packed-instances-before.bin", vertices, base,
+	                     packed, earlier, MaxVertexBytes, &vertex_budget);
+}
+
 bool IsC586DisplayCaptureState(const NeoGraphics::FirstDraw& draw) {
 	using namespace Pm4;
 	const auto& color = draw.color0;
@@ -6217,15 +7021,22 @@ bool IsC586DisplayCaptureState(const NeoGraphics::FirstDraw& draw) {
 	       ctx.Value(SPI_PS_INPUT_ADDR) == 0x302u;
 }
 
+void CaptureDisplayNoise(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
+                         std::span<const PriorWrite> earlier, TextureCaptureBudget& budget) {
+	const auto global = UserPointer(draw, Pm4::SPI_SHADER_USER_DATA_PS_0);
+	ShaderTextureResource noise {};
+	if (ReadFiveTargetInput(capture, "c586-noise-tsharp.bin", AddOffset(global, 0x200u),
+	                        std::as_writable_bytes(std::span(noise.fields)), earlier) &&
+	    noise.Type() == Prospero::ImageType::kColor2DArray) {
+		CaptureFiveTargetTextureBacking(capture, "c586-noise", noise, earlier, budget);
+	}
+}
+
 void CaptureC586DisplayInputs(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
                               std::span<const PriorWrite> earlier, TextureCaptureBudget& budget) {
-	auto& manifest = capture.Manifest();
-	manifest.Printf("C586 display inputs before submission. Recognized earlier writes may be incomplete.\n");
-	const auto global = UserPointer(draw, Pm4::SPI_SHADER_USER_DATA_PS_0);
+	capture.Manifest().Printf("C586 display inputs before submission. Recognized earlier writes may be incomplete.\n");
+	CaptureDisplayNoise(capture, draw, earlier, budget);
 	const auto pass = UserPointer(draw, Pm4::SPI_SHADER_USER_DATA_PS_0 + 2u);
-	ShaderTextureResource noise {};
-	const bool have_noise = ReadFiveTargetInput(capture, "c586-noise-tsharp.bin", AddOffset(global, 0x200u),
-	                                          std::as_writable_bytes(std::span(noise.fields)), earlier);
 	std::array<uint32_t, 10> root {};
 	const bool have_pass = ReadFiveTargetInput(capture, "c586-pass-root.bin", pass,
 	                                         std::as_writable_bytes(std::span(root)), earlier);
@@ -6237,9 +7048,6 @@ void CaptureC586DisplayInputs(DrawCapture& capture, const NeoGraphics::FirstDraw
 		std::array<std::byte, 0x10> controls {};
 		ReadFiveTargetInput(capture, "c586-constants-0000.bin", constants, scale, earlier);
 		ReadFiveTargetInput(capture, "c586-constants-00bc.bin", AddOffset(constants, 0xbcu), controls, earlier);
-	}
-	if (have_noise && noise.Type() == Prospero::ImageType::kColor2DArray) {
-		CaptureFiveTargetTextureBacking(capture, "c586-noise", noise, earlier, budget);
 	}
 	if (source && source->Type() == Prospero::ImageType::kColor2D) {
 		CaptureFiveTargetTextureBacking(capture, "c586-source", *source, earlier, budget,
@@ -7990,6 +8798,119 @@ static void CaptureDrawRegisters(DrawCapture& capture, const NeoGraphics::FirstD
 	}
 }
 
+enum class PostDepthAtlasDraw : size_t { HalfColor, DepthExport };
+
+static std::optional<PostDepthAtlasDraw> GetPostDepthAtlasDraw(
+    const NeoGraphics::FirstDraw& draw, uint64_t geometry, uint64_t pixel) {
+	using namespace Pm4;
+	const auto& context = draw.context;
+	if (draw.indices || draw.gs_back_program_guest_va != 0u || draw.location.header != 0xc0012d00u ||
+	    draw.vertex_count != 3u || draw.instance_count != 1u || draw.initiator != 2u ||
+	    draw.primitive_type != 4u || draw.shader_stages != 0x02002000u || draw.ps.rsrc2 != 4u ||
+	    context.Value(PA_SC_SCREEN_SCISSOR_BR) != 0x02d00500u ||
+	    context.Value(PA_SC_VPORT_SCISSOR_0_BR) != 0x02d00500u ||
+	    context.Value(SPI_PS_INPUT_ENA) != 2u || context.Value(SPI_PS_INPUT_ADDR) != 2u) {
+		return std::nullopt;
+	}
+	const auto& color = draw.color0;
+	if (geometry == BasicGeometry && pixel == 0x5f201cf27a155877ull &&
+	    draw.shader.Value(SPI_SHADER_PACE_ID_GS) == 0x3a070aa0u &&
+	    draw.shader.Value(SPI_SHADER_PACE_ID_PS) == 0x0ef431d9u &&
+	    draw.gs.rsrc1 == 0x622c0042u && draw.gs.rsrc2 == 0x00030004u &&
+	    draw.ps.rsrc1 == 0x022c0000u && color.width == 1280u && color.height == 720u &&
+	    color.info == 0x00050404u && color.attrib == 0u && color.attrib2 == 0x013fc2cfu &&
+	    color.attrib3 == 0x4dc6c000u && color.dcc_control == 0x48u && color.write_mask == 0xfu &&
+	    NeoWorldMrt::Detail::Base(context, CB_COLOR0_DCC_BASE, CB_COLOR0_DCC_BASE_EXT) == 0u &&
+	    context.Value(CB_TARGET_MASK) == 0xfu && context.Value(CB_SHADER_MASK) == 1u &&
+	    context.Value(DB_DEPTH_CONTROL) == 0x00700770u &&
+	    context.Value(DB_DEPTH_SIZE_XY) == 0u && context.Value(DB_SHADER_CONTROL) == 0x810u &&
+	    context.Value(SPI_SHADER_Z_FORMAT) == 0u && context.Value(SPI_SHADER_COL_FORMAT) == 1u) {
+		return PostDepthAtlasDraw::HalfColor;
+	}
+	if (geometry == NeoDrawResources::RectangleGeometry && pixel == 0xfe4a78c9224d0c8full &&
+	    draw.shader.Value(SPI_SHADER_PACE_ID_GS) == 0x3a42e404u &&
+	    draw.shader.Value(SPI_SHADER_PACE_ID_PS) == 0x24c9b659u &&
+	    draw.gs.rsrc1 == 0x622c00c2u && draw.gs.rsrc2 == 0x00030008u && draw.ps.rsrc1 == 0x022c0040u && color.write_mask == 0u &&
+	    context.Value(CB_TARGET_MASK) == 0u && context.Value(CB_SHADER_MASK) == 0u &&
+	    context.Value(DB_DEPTH_SIZE_XY) == 0x02cf04ffu && context.Value(DB_DEPTH_VIEW) == 0u &&
+	    context.Value(DB_Z_INFO) == 0x183u && context.Value(DB_STENCIL_INFO) == 0x20000181u &&
+	    context.Value(DB_DEPTH_CONTROL) == 0x00700776u && context.Value(DB_SHADER_CONTROL) == 1u &&
+	    NeoWorldMrt::Detail::Base(context, DB_HTILE_DATA_BASE, DB_HTILE_DATA_BASE_HI) == 0u &&
+	    context.Value(SPI_SHADER_Z_FORMAT) == 1u && context.Value(SPI_SHADER_COL_FORMAT) == 0u) {
+		return PostDepthAtlasDraw::DepthExport;
+	}
+	return std::nullopt;
+}
+
+static void CapturePostDepthAtlasDraw(DrawCapture& capture, const NeoGraphics::FirstDraw& draw,
+                                      PostDepthAtlasDraw profile, std::span<const PriorWrite> earlier) {
+	using namespace Pm4;
+	capture.Manifest().Printf(
+	    "Post-atlas raster candidate. Inputs are pre-submission snapshots. Verify atlas ownership from retirement.\n");
+	if (profile == PostDepthAtlasDraw::HalfColor) {
+		const auto packed = UserPointer(draw, SPI_SHADER_USER_DATA_GS_0);
+		const auto high = draw.shader.Value(SPI_SHADER_USER_DATA_GS_0 + 1u).value_or(0u);
+		std::array<std::byte, 112> vertices {};
+		if (((high >> 12u) << 4u) == vertices.size()) {
+			const auto address = (packed << 4u) & 0xffffffffffffull;
+			ReadFiveTargetInput(capture, "post-atlas-gs-vertices-before.bin", address, vertices, earlier);
+		}
+		TileSizeAlign color {};
+		if (TileGetRenderTargetSize(1280u, 720u, TileGetRenderTargetPitch(1280u, 1u), 1u, color)) {
+			CaptureImageLoadBacking(capture, "post-atlas-cb0", draw.color0.base_guest_va,
+			                        color.size, earlier, 0x100000u);
+		}
+		return;
+	}
+
+	const auto gs_table = UserPointer(draw, SPI_SHADER_USER_DATA_GS_0);
+	const auto gs_metadata = UserPointer(draw, SPI_SHADER_USER_DATA_GS_0 + 2u);
+	const auto ps_tsharp = UserPointer(draw, SPI_SHADER_USER_DATA_PS_0);
+	capture.Manifest().Printf(
+	    "Depth gather GS PACE 3a42e404: V# table at 0x%" PRIx64 " and three attribute words at 0x%" PRIx64
+	    "; PS PACE 24c9b659 loads exactly one 32-byte T# at 0x%" PRIx64 "\n",
+	    gs_table, gs_metadata, ps_tsharp);
+	std::vector<NeoDrawResources::ReadRange> ranges;
+	const char* gs_error = nullptr;
+	ResourceReader reader(ranges, gs_error);
+	CopyVertexTables(reader, gs_table, gs_metadata, 2u, 3u, false);
+	for (const auto& range: ranges) {
+		LogPriorWrites(capture.Manifest(), range.name, range.address, range.bytes.size(), earlier);
+		capture.Write(range.name, range.address, std::as_bytes(std::span(range.bytes)));
+	}
+	if (gs_error != nullptr) {
+		capture.Manifest().Printf("Depth gather GS nested reads need further validation: %s\n", gs_error);
+	}
+
+	ShaderTextureResource texture {};
+	static_assert(sizeof(texture.fields) == 32u);
+	if (ReadFiveTargetInput(capture, "post-atlas-depth-source-tsharp.bin", ps_tsharp,
+	                        std::as_writable_bytes(std::span(texture.fields)), earlier)) {
+		capture.Manifest().Printf(
+		    "Depth gather source VA 0x%" PRIx64 " format %u type %u tile %u extent %ux%u mip %u..%u "
+		    "metadata VA 0x%" PRIx64 " flags %u/%u\n",
+		    texture.Base40(), unsigned(texture.Format()), unsigned(texture.Type()), unsigned(texture.TileMode()),
+		    unsigned(texture.Width5()) + 1u, unsigned(texture.Height5()) + 1u,
+		    texture.BaseLevel(), texture.LastLevel(), texture.MetaAddr() << 8u,
+		    texture.MetaCompress(), texture.WriteCompress());
+		if (const auto storage = DescribeImageLoadStorage(texture)) {
+			CaptureImageLoadBacking(capture, "post-atlas-depth-source", storage->color.address,
+			                        storage->color.bytes, earlier);
+			if (storage->dcc_bytes != 0u) {
+				CaptureImageLoadBacking(capture, "post-atlas-depth-source-dcc", storage->dcc_address,
+				                        storage->dcc_bytes, earlier);
+			}
+		}
+	}
+	const auto z = NeoWorldMrt::Detail::Base(draw.context, DB_Z_WRITE_BASE, DB_Z_WRITE_BASE_HI);
+	const auto read_z = NeoWorldMrt::Detail::Base(draw.context, DB_Z_READ_BASE, DB_Z_READ_BASE_HI);
+	TileSizeAlign depth {}, stencil {}, htile {};
+	if (z == read_z && TileGetDepthSize(1280u, 720u, Prospero::DepthFormat::kZ32F,
+	                                 Prospero::StencilFormat::k8UInt, false, stencil, htile, depth)) {
+		CaptureImageLoadBacking(capture, "post-atlas-d32", z, depth.size, earlier, 0x400000u);
+	}
+}
+
 enum class QueuedWorldPair : size_t { A93a, Ps3716, C939, Ps112b, A209FoldedPairs, A209FoldedOctets, Count };
 
 struct QueuedWorldShaders {
@@ -8321,14 +9242,27 @@ bool CaptureHdrRect(const NeoQueue::IndirectDraw& indirect, uint64_t submission_
 
 } // namespace
 
+bool IsNeoRg32InstancedStripCapture(const NeoGraphics::FirstDraw& draw) {
+	if (!IsRg32InstancedStripCaptureState(draw)) {
+		return false;
+	}
+	const auto gs = ShaderCopyGuestProgram(draw.gs.program_guest_va, Rg32StripGeometryWords);
+	const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, Rg32StripPixelWords);
+	return gs && ps && gs->hash == Rg32StripGeometryHash && ps->hash == Rg32StripPixelHash &&
+	       gs->words.size() == Rg32StripGeometryWords && ps->words.size() == Rg32StripPixelWords &&
+	       gs->type == Prospero::ShaderBinaryType::kGs && ps->type == Prospero::ShaderBinaryType::kPs &&
+	       gs->scratch_size_dwords == 0u && ps->scratch_size_dwords == 0u;
+}
+
 static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_guest_va,
                             const NeoPm4::PacketLocation* rejected_draw,
-                            const std::array<uint32_t, 4>* ordered_args) {
+                            const std::array<uint32_t, 4>* ordered_args, bool rg32_candidate = false) {
 	if (!Config::GraphicsDebugDumpEnabled()) {
 		return;
 	}
 	const auto folder = Config::GetShaderLogFolder() /
-	                    (ordered_args ? "neo-rejected-ordered-point" : "neo-rejected-queue") /
+	                    (rg32_candidate ? "neo-rg32-strip-candidate" :
+	                     ordered_args ? "neo-rejected-ordered-point" : "neo-rejected-queue") /
 	                    fmt::format("{:012x}", submission_guest_va);
 	size_t first = 0;
 	if (rejected_draw != nullptr) {
@@ -8357,6 +9291,8 @@ static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_gues
 	size_t captured  = 0;
 	QueuedWorldCaptureSet captured_layered_inputs {};
 	bool captured_hdr_rect = false;
+	bool captured_rg32_strip = false;
+	std::array<bool, 2> captured_post_depth_atlas {};
 	std::array<bool, 2> captured_short_mesh {};
 	bool captured_175d_world = false;
 	bool captured_a209_world = false;
@@ -8390,16 +9326,34 @@ static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_gues
 			continue;
 		}
 		const auto prior_count = prior_writes.size();
+		const bool rg32_strip_raster = !indirect && IsRg32InstancedStripCaptureState(*draw);
 		const auto& color = draw->color0;
 		const bool alpha_mask = color.info == 0x9804u && color.width == 3840u && color.height == 2160u;
-		const auto bytes_per_pixel = alpha_mask ? 1u : 4u;
+		const bool rgb10_compressed = color.info == 0x10008024u && color.dcc_control == 0x00180028u;
+		const bool rgb10_uncompressed = color.info == 0x8024u && color.dcc_control == 0x48u &&
+		                               NeoWorldMrt::Detail::Base(draw->context, Pm4::CB_COLOR0_DCC_BASE,
+		                                                        Pm4::CB_COLOR0_DCC_BASE_EXT) == 0u;
+		const bool rgb10 = (rgb10_compressed || rgb10_uncompressed) && color.width == NeoWorldMrt::Width &&
+		                   color.height == NeoWorldMrt::Height && color.attrib == 0u &&
+		                   color.attrib2 == 0x027fc59fu &&
+		                   draw->context.Value(Pm4::CB_COLOR0_VIEW) == 0u;
+		const auto bytes_per_pixel = alpha_mask ? 1u : rg32_strip_raster ? 8u : 4u;
 		TileSizeAlign color_size {};
 		if (color.base_guest_va != 0 && color.write_mask != 0 && color.attrib3 == 0x4dc6c000u &&
-		    (alpha_mask || color.info == 0x8028u || color.info == 0x10008028u) &&
+		    (alpha_mask || rgb10 || rg32_strip_raster || color.info == 0x8028u || color.info == 0x10008028u) &&
 		    TileGetRenderTargetSize(color.width, color.height,
 		                            TileGetRenderTargetPitch(color.width, bytes_per_pixel),
 		                            bytes_per_pixel, color_size)) {
 			prior_writes.push_back({{color.base_guest_va, color_size.size}, operation.location, alpha_mask});
+			if ((rgb10 && rgb10_compressed) || rg32_strip_raster) {
+				const auto dcc = NeoWorldMrt::Detail::Base(draw->context, Pm4::CB_COLOR0_DCC_BASE,
+				                                           Pm4::CB_COLOR0_DCC_BASE_EXT);
+				TileSizeAlign metadata {};
+				if (dcc != 0u && TileGetDccSize(color.width, color.height, 1u, bytes_per_pixel, 1u,
+				                               NeoWorldMrt::ColorTileMode, metadata)) {
+					prior_writes.push_back({{dcc, metadata.size}, operation.location});
+				}
+			}
 		}
 		const auto ordinal = index++;
 		if (ordinal < first) {
@@ -8408,6 +9362,9 @@ static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_gues
 		const bool focused = rejected_draw &&
 		                     operation.location.buffer_guest_va == rejected_draw->buffer_guest_va &&
 		                     operation.location.dword_offset == rejected_draw->dword_offset;
+		if (rg32_candidate && !focused) {
+			break;
+		}
 		const auto earlier = std::span(prior_writes).first(prior_count);
 		if (indirect && !ordered_args && !captured_hdr_rect) {
 			captured_hdr_rect = CaptureHdrRect(*indirect, submission_guest_va, earlier);
@@ -8515,34 +9472,60 @@ static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_gues
 		                            *observed_args == std::array {(*observed_args)[0], 1u, 0u, 0u} &&
 		                            IsGsA57eWorldCaptureState(*draw);
 		const bool c586_raster = !indirect && IsC586DisplayCaptureState(*draw);
+		const bool display_noise_raster = !indirect && rgb10 && !draw->indices && draw->vertex_count == 3u &&
+		    draw->instance_count == 1u && draw->shader_stages == 0x02002000u && draw->primitive_type == 6u &&
+		    draw->location.header == 0xc0012d00u && draw->initiator == 2u &&
+		    draw->gs.rsrc1 == 0x622c0082u && draw->gs.rsrc2 == 0x00030010u &&
+		    draw->ps.rsrc1 == 0x022c02c5u && draw->ps.rsrc2 == 0x00000008u;
+		const bool display_rgb10_raster = !indirect && rgb10 && !draw->indices && draw->vertex_count == 3u &&
+		    draw->instance_count == 1u && draw->shader_stages == 0x02002000u && draw->primitive_type == 4u &&
+		    draw->location.header == 0xc0012d00u && draw->initiator == 2u &&
+		    draw->gs.rsrc1 == 0x622c0042u && draw->gs.rsrc2 == 0x00030000u &&
+		    draw->ps.rsrc1 == 0x022c0080u && draw->ps.rsrc2 == 4u &&
+		    draw->context.Value(Pm4::SPI_PS_INPUT_ENA) == 2u && draw->context.Value(Pm4::SPI_PS_INPUT_ADDR) == 2u &&
+		    draw->context.Value(Pm4::CB_BLEND0_CONTROL) == 0x65040504u;
 		const bool tile_list_color_raster = !indirect && IsTileListColorCaptureState(*draw);
 		const bool tile_list_stencil_raster = !indirect && IsTileListStencilCaptureState(*draw);
 		const bool short_mesh_raster = !indirect && IsShortStencilPointCaptureState(*draw);
 		const auto palette_pair = !indirect ? GetDirectWorldPalettePair(*draw) : std::nullopt;
 		const bool legacy_palette = palette_pair == DirectWorldPalettePair::Legacy;
 		const bool ordinary_palette = palette_pair == DirectWorldPalettePair::Ordinary;
+		const bool palette_color_raster = !indirect && NeoWorldMrt::PaletteColorDiagnosticRaster(*draw);
 		const auto* skinned_atlas_profile = indirect ? nullptr : GetSkinnedDepthAtlasCapture(*draw);
+		const bool extended_user_atlas_raster = !indirect && IsDepthAtlasExtendedUserCapture(*draw);
 		constexpr size_t MaxShaderWords = MaxFileBytes / sizeof(uint32_t);
 		const auto gs_words = skinned_atlas_profile ? skinned_atlas_profile->geometry_words :
-		                      c586_raster ? 32u : tile_list_color_raster ? 64u : tile_list_stencil_raster ? 148u :
+		                      extended_user_atlas_raster ? 300u :
+		                      rg32_strip_raster ? Rg32StripGeometryWords : c586_raster ? 32u : display_noise_raster ? 92u :
+		                      display_rgb10_raster ? 44u : tile_list_color_raster ? 64u :
+		                      tile_list_stencil_raster ? 148u :
 		                      de3f_raster ? 60u : gs8661_raster ? 1076u : gs175d_raster ? 6848u :
 		                      a209_raster ? 6464u : gs_a57e_raster ? 1028u :
 		                      short_mesh_raster ? 396u : dither_raster ? 676u :
+		                      palette_color_raster ? NeoWorldMrt::PaletteColorDiagnosticGsWords :
 		                      legacy_palette ? 1056u : ordinary_palette ? 1020u : 0u;
-		const auto ps_words = skinned_atlas_profile ? 12u : c586_raster ? 176u :
+		const auto ps_words = (skinned_atlas_profile || extended_user_atlas_raster) ? 12u : rg32_strip_raster ? Rg32StripPixelWords :
+		                      c586_raster ? 176u : display_noise_raster ? 1304u :
 		                      tile_list_color_raster || tile_list_stencil_raster ? 72u :
 		                      de3f_raster ? 1032u : gs8661_raster ? 1648u :
 		                      (gs175d_raster || a209_raster) ? 1328u : gs_a57e_raster ? 1360u : dither_raster ? 428u :
+		                      palette_color_raster ? NeoWorldMrt::PaletteColorDiagnosticPsWords :
 		                      short_mesh_raster ? 772u : legacy_palette ? 1304u : ordinary_palette ? 1084u : 0u;
-		const bool exact_stage_types = c586_raster || tile_list_color_raster || tile_list_stencil_raster ||
+		const bool exact_stage_types = rg32_strip_raster || c586_raster || display_noise_raster || display_rgb10_raster ||
+		                               tile_list_color_raster || tile_list_stencil_raster ||
 		                               de3f_raster || gs8661_raster || gs175d_raster || a209_raster ||
-		                               gs_a57e_raster || short_mesh_raster;
+		                               gs_a57e_raster || short_mesh_raster || palette_color_raster;
 		const auto gs = capture.Shader("GS", draw->gs, MaxShaderWords, gs_words,
 		                               exact_stage_types ? std::optional {Prospero::ShaderBinaryType::kGs} : std::nullopt);
 		const auto ps = capture.Shader("PS", draw->ps, MaxShaderWords, ps_words,
 		                               exact_stage_types ? std::optional {Prospero::ShaderBinaryType::kPs} : std::nullopt);
+		const auto post_depth_atlas = indirect ? std::nullopt : GetPostDepthAtlasDraw(*draw, gs, ps);
+		const bool capture_post_depth_atlas =
+		    post_depth_atlas && ps != 0u && !captured_post_depth_atlas[static_cast<size_t>(*post_depth_atlas)];
 		const bool short_mesh = short_mesh_raster && gs == ShortStencilPointGeometry && ps == StencilPointPixel;
 		const bool c586_display = c586_raster && gs == OffscreenColorGeometry && ps == DisplayColorPixel;
+		const bool display_noise = display_noise_raster && gs == 0xf1949c1284eec58eull && ps == 0x1019e2df30b393bfull;
+		const bool display_rgb10 = display_rgb10_raster && gs == 0x7a7b928520de2dc0ull && ps != 0u;
 		const bool de3f_atlas = de3f_raster && gs == 0x12a47bd513e9932full && ps == 0xde3f3ad9629f68f7ull;
 		const bool gs8661_world = gs8661_raster && gs == 0x86618a546f645475ull && ps == 0xcb5ace660c8d3551ull;
 		const bool gs_a57e_world = gs_a57e_raster && gs == 0xa57e18cf8a3f7c71ull && ps == 0x92aefc443e2779dcull;
@@ -8556,10 +9539,14 @@ static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_gues
 		const bool direct_palette = (legacy_palette && gs == 0xaf1ac0519108175aull && ps == 0x317a8fb83ac12c49ull) ||
 		                            (ordinary_palette && gs == 0xd65a192156e8f454ull && ps == 0x8403aafa7d30950dull);
 		const bool palette_raster = direct_palette && HasWorldDepthCaptureState(*draw);
-		const bool five_target_depth = (!indirect && IsFiveTargetDepthCapture(*draw)) || palette_raster;
-		const bool depth_atlas_points = !indirect && !draw->indices && gs == DepthAtlasGeometry &&
-		                                ps == DepthAtlasPixel && draw->primitive_type == 1u &&
-		                                draw->color0.write_mask == 0u;
+		const bool palette_color = palette_color_raster && gs == NeoWorldMrt::PaletteColorDiagnosticGsHash &&
+		                           ps == NeoWorldMrt::PaletteColorDiagnosticPsHash;
+		const bool five_target_depth = (!indirect && IsFiveTargetDepthCapture(*draw)) || palette_raster || palette_color;
+		const bool depth_atlas_extended_user = extended_user_atlas_raster &&
+		                                       gs == DepthAtlasExtendedUserGeometry && ps == DepthAtlasPixel;
+		const bool depth_atlas_points = depth_atlas_extended_user ||
+		    (!indirect && !draw->indices && gs == DepthAtlasGeometry &&
+		     ps == DepthAtlasPixel && draw->primitive_type == 1u && draw->color0.write_mask == 0u);
 		const auto skin_pixel = gs == DirectSkinnedPointGeometry ? NeoDrawResources::GetDepthPointPixel(*draw)
 		                                                       : std::nullopt;
 		const bool direct_skin_count = (draw->vertex_count >= 1u && draw->vertex_count <= 4u) ||
@@ -8615,6 +9602,13 @@ static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_gues
 			if (observed_args && gs == 0x5aaf5cf5e16f6934ull && ps == 0x0d45b16f35449e9bull) {
 				CaptureAceCompactWorldResources(capture, *draw, *observed_args, earlier, five_target_budget);
 			}
+			if (observed_args && gs == 0x9546ad488408e01cull && ps == 0x212022b8c78b0dc5ull &&
+			    draw->gs.rsrc1 == 0x022c02cbu && draw->gs.rsrc2 == 0x00090018u &&
+			    draw->ps.rsrc1 == 0x022c0145u && draw->ps.rsrc2 == 0x14u &&
+			    draw->context.Value(Pm4::SPI_PS_INPUT_ENA) == 0x2b02u &&
+			    draw->context.Value(Pm4::SPI_PS_INPUT_ADDR) == 0x2b02u) {
+				CaptureAceCompactWorldResources(capture, *draw, *observed_args, earlier, five_target_budget, true);
+			}
 			if (observed_args && gs == 0x93f3a1fc288233c7ull && ps == 0xfdc835978ea01752ull) {
 				CaptureAceAtlasWorldResources(capture, *draw, *observed_args, earlier, five_target_budget);
 			}
@@ -8627,17 +9621,22 @@ static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_gues
 			CaptureStencilPointTargets(capture, *draw, earlier);
 			CaptureDirectSkinnedPointResources(capture, *draw, earlier);
 		} else if (depth_atlas_points) {
-			CaptureDepthAtlasPointResources(capture, *draw, earlier);
+			CaptureDepthAtlasPointResources(capture, *draw, depth_atlas_extended_user ? 8u : 6u, earlier);
 		} else if (skinned_atlas) {
 			CaptureSkinnedDepthAtlasResources(capture, *draw, *skinned_atlas_profile, earlier);
 		}
 		if (indirect || focused || ffr_indexed || depth_rectangles || direct_skinned_points || depth_atlas_points ||
-		    skinned_atlas || alpha_mask || c586_display || de3f_atlas || tile_list_color || tile_list_stencil ||
+		    skinned_atlas || alpha_mask || c586_display || display_noise || display_rgb10 || de3f_atlas ||
+		    tile_list_color || tile_list_stencil ||
 		    five_target_depth || five_target_dither || direct_palette || short_mesh ||
-		    IsOffscreenColorCapture(*draw, gs, ps) ||
+		    rg32_strip_raster || capture_post_depth_atlas || IsOffscreenColorCapture(*draw, gs, ps) ||
 		    (draw->indices && (IndexedVanityKind(gs, ps) || NavigationTextureCount(gs, ps) != 0)) ||
 		    (gs == NeoDrawResources::RectangleGeometry && ps == NeoDrawResources::AlphaTextureRectanglePixel)) {
 			CaptureDrawRegisters(capture, *draw);
+		}
+		if (capture_post_depth_atlas) {
+			captured_post_depth_atlas[static_cast<size_t>(*post_depth_atlas)] = true;
+			CapturePostDepthAtlasDraw(capture, *draw, *post_depth_atlas, earlier);
 		}
 		const auto dcc_lo      = draw->context.Value(Pm4::CB_COLOR0_DCC_BASE).value_or(0);
 		const auto dcc_hi      = draw->context.Value(Pm4::CB_COLOR0_DCC_BASE_EXT).value_or(0);
@@ -8669,8 +9668,23 @@ static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_gues
 		}
 		if (ffr_indexed) {
 			CaptureFfrIndexedInputs(capture, *draw, u32_indices, earlier);
+		} else if (rg32_strip_raster) {
+			if (gs != Rg32StripGeometryHash || ps != Rg32StripPixelHash) {
+				manifest.Printf("RG32 strip differs from the archived candidate pair; only programs and raster were captured\n");
+			} else if (!captured_rg32_strip) {
+				captured_rg32_strip = true;
+				CaptureRg32InstancedStripInputs(capture, *draw, earlier);
+				CaptureRg32InstancedStripAttachments(
+				    capture, *draw, std::span(plan.operations).first(&operation - plan.operations.data()));
+			}
 		} else if (c586_display) {
 			CaptureC586DisplayInputs(capture, *draw, earlier, alpha_rectangle_budget);
+		} else if (display_noise) {
+			CaptureDisplayNoise(capture, *draw, earlier, alpha_rectangle_budget);
+		} else if (display_rgb10) {
+			std::array<std::byte, 0x20> root {};
+			ReadFiveTargetInput(capture, "display-rgb10-ps-root-before.bin",
+			                    UserPointer(*draw, Pm4::SPI_SHADER_USER_DATA_PS_0), root, earlier);
 		} else if (de3f_atlas) {
 			CaptureDe3fAtlasInputs(capture, *draw, earlier, five_target_budget);
 		} else if (tile_list_color) {
@@ -8684,7 +9698,8 @@ static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_gues
 				CaptureShortStencilPointInputs(capture, *draw, earlier);
 			}
 		} else if (five_target_depth) {
-			CaptureFiveTargetDepthResources(capture, *draw, gs, ps, earlier, five_target_budget, {}, palette_raster);
+			CaptureFiveTargetDepthResources(capture, *draw, gs, ps, earlier, five_target_budget, {},
+			                                palette_raster || palette_color);
 		} else if (five_target_dither) {
 			CaptureFiveTargetDitherResources(capture, *draw, earlier, five_target_budget);
 		} else {
@@ -8701,6 +9716,11 @@ static void CaptureNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_gues
 		                           MaxTileListColorCaptureBytes - tile_list_color_budget.remaining +
 		                           MaxTileListStencilCaptureBytes - tile_list_stencil_budget.remaining);
 	}
+}
+
+void CaptureNeoRg32InstancedStripCandidate(const NeoQueue::Plan& plan, uint64_t submission_guest_va,
+                                          const NeoPm4::PacketLocation& location) {
+	CaptureNeoDraws(plan, submission_guest_va, &location, nullptr, true);
 }
 
 void CaptureRejectedNeoDraws(const NeoQueue::Plan& plan, uint64_t submission_guest_va,
@@ -8902,6 +9922,152 @@ bool CaptureNeoCullCheckpointPointDraw(const NeoQueue::IndirectDraw& indirect, u
 	return finish(complete);
 }
 
+bool IsNeoIndirectDepthAtlasCapture(const NeoQueue::IndirectDraw& indirect) {
+	const auto& draw = indirect.draw;
+	const auto& cx = draw.context;
+	const bool ordinary = draw.gs.rsrc1 == 0x022c01c3u && draw.gs.rsrc2 == 0x00090016u;
+	const bool adjusted = draw.gs.rsrc1 == 0x022c0103u && draw.gs.rsrc2 == 0x00090012u;
+	const auto selector = draw.shader.Value(Pm4::SPI_SHADER_USER_DATA_GS_0 + (adjusted ? 8u : 10u)).value_or(0u);
+	return draw.location.header == 0xc0032400u && !draw.indices && draw.primitive_type == 1u &&
+	       draw.initiator == 2u && draw.shader_stages == 0x82030u && (ordinary || adjusted) &&
+	       draw.ps.rsrc1 == 0x022c0081u && draw.ps.rsrc2 == 8u && (selector & 0xf8000000u) == 0x10000000u &&
+	       draw.color0.write_mask == 0u && cx.Value(Pm4::CB_TARGET_MASK) == 0u &&
+	       cx.Value(Pm4::CB_SHADER_MASK) == 0u && cx.Value(Pm4::DB_DEPTH_CONTROL) == 0x00700716u &&
+	       cx.Value(Pm4::DB_DEPTH_SIZE_XY) == 0x0fff03ffu && cx.Value(Pm4::DB_Z_INFO) == 0xa2900981u &&
+	       cx.Value(Pm4::DB_STENCIL_INFO) == 0x20000180u && cx.Value(Pm4::DB_DEPTH_VIEW) == 0x02000000u;
+}
+
+bool CaptureNeoIndirectDepthAtlas(const NeoQueue::IndirectDraw& indirect, uint64_t submission_guest_va,
+                                 const std::array<uint32_t, 4>& args, uint64_t cull_args_guest_va,
+                                 NeoQueue::SnapshotRange completed_list,
+                                 std::span<const NeoQueue::SnapshotRange> intervening_writes,
+                                 bool capture_attachments) {
+	constexpr size_t DepthBytes = 0x800000u;
+	constexpr size_t HtileBytes = 0x40000u;
+	constexpr auto GsUser = Pm4::SPI_SHADER_USER_DATA_GS_0;
+	constexpr auto PsUser = Pm4::SPI_SHADER_USER_DATA_PS_0;
+	const auto count = args[0];
+	if (!Config::GraphicsDebugDumpEnabled() || !IsNeoIndirectDepthAtlasCapture(indirect) ||
+	    count == 0u || count > 1024u || args != std::array {count, 1u, 0u, 0u}) {
+		return false;
+	}
+	const auto& draw = indirect.draw;
+	const auto base = [&](uint32_t low, uint32_t high) { return NeoWorldMrt::Detail::Base(draw.context, low, high); };
+	const auto depth = base(Pm4::DB_Z_READ_BASE, Pm4::DB_Z_READ_BASE_HI);
+	const auto htile = base(Pm4::DB_HTILE_DATA_BASE, Pm4::DB_HTILE_DATA_BASE_HI);
+	if (depth == 0u || htile == 0u || depth != base(Pm4::DB_Z_WRITE_BASE, Pm4::DB_Z_WRITE_BASE_HI) ||
+	    base(Pm4::DB_STENCIL_READ_BASE, Pm4::DB_STENCIL_READ_BASE_HI) != 0u ||
+	    base(Pm4::DB_STENCIL_WRITE_BASE, Pm4::DB_STENCIL_WRITE_BASE_HI) != 0u ||
+	    OverlapsInterveningWrite(std::array {NeoQueue::SnapshotRange {depth, DepthBytes}}, htile, HtileBytes)) {
+		return false;
+	}
+	const std::array attachments {NeoQueue::SnapshotRange {depth, DepthBytes},
+	                              NeoQueue::SnapshotRange {htile, HtileBytes}};
+	const auto input_conflicts = [&](uint64_t address, size_t bytes) {
+		return OverlapsInterveningWrite(intervening_writes, address, bytes) ||
+		       OverlapsInterveningWrite(attachments, address, bytes);
+	};
+	const bool adjusted = draw.gs.rsrc1 == 0x022c0103u;
+	const auto gs_words = adjusted ? 372u : 300u;
+	constexpr size_t PsWords = 72u;
+	std::array<uint32_t, 4> current {};
+	if (input_conflicts(indirect.args_guest_va, sizeof(current)) ||
+	    input_conflicts(draw.gs.program_guest_va, gs_words * sizeof(uint32_t)) ||
+	    input_conflicts(draw.ps.program_guest_va, PsWords * sizeof(uint32_t)) ||
+	    !LibKernel::Memory::TryCopyGuestMemory(indirect.args_guest_va, current.data(), sizeof(current)) ||
+	    current != args) {
+		return false;
+	}
+	const auto folder = Config::GetShaderLogFolder() / "neo-ordered-depth-atlas" /
+	                    fmt::format("{:012x}", submission_guest_va) /
+	                    fmt::format("draw-{:012x}-{:04x}", draw.location.buffer_guest_va, draw.location.dword_offset);
+	size_t remaining = 16u * 1024u * 1024u;
+	DrawCapture capture(folder, remaining);
+	if (!capture.IsOpen()) {
+		return false;
+	}
+	auto& manifest = capture.Manifest();
+	manifest.Printf("Retired cull args VA 0x%" PRIx64 ", published list 0x%" PRIx64 "+%" PRIu64
+	                ", draw args %u %u %u %u, %zu intervening ranges\n", cull_args_guest_va,
+	                completed_list.address, completed_list.bytes, args[0], args[1], args[2], args[3],
+	                intervening_writes.size());
+	const auto gs = capture.Shader("GS", draw.gs, gs_words, gs_words, Prospero::ShaderBinaryType::kGs);
+	const auto ps = capture.Shader("PS", draw.ps, PsWords, PsWords, Prospero::ShaderBinaryType::kPs);
+	if (gs != (adjusted ? 0x21a7eee04a3392b9ull : DepthAtlasExtendedUserGeometry) || ps != TileListColorPixel) {
+		return false;
+	}
+	CaptureDrawRegisters(capture, draw);
+	capture.Write("indirect-draw-arguments-ordered.bin", indirect.args_guest_va, std::as_bytes(std::span(current)));
+	const auto read = [&](const char* name, uint64_t address, auto& value) {
+		auto bytes = std::as_writable_bytes(std::span(value));
+		return !input_conflicts(address, bytes.size()) && capture.Read(name, address, bytes);
+	};
+	const auto read_range = [&](const char* name, uint64_t address, size_t bytes, size_t limit) {
+		return !input_conflicts(address, bytes) && capture.ReadRange(name, address, bytes, limit);
+	};
+	const auto global = UserPointer(draw, GsUser);
+	std::array<ShaderBufferResource, 3> global_views {};
+	const auto selector = *draw.shader.Value(GsUser + (adjusted ? 8u : 10u));
+	const auto slot = selector & 0x3ffu;
+	const auto first = ((selector >> 10u) & 0x1ffffu) * 16u;
+	std::array<ShaderBufferResource, 1> list {};
+	if (read("gs-global.bin", global, global_views) && IsPointBuffer(global_views[2]) &&
+	    global_views[2].Stride() == sizeof(list[0]) && slot < global_views[2].NumRecords() &&
+	    read("gs-list-vsharp.bin", AddOffset(global_views[2].Base48(), slot * sizeof(list[0])), list)) {
+		const auto offset = uint64_t {first} * sizeof(uint32_t);
+		const auto bytes = static_cast<size_t>(count) * sizeof(uint32_t);
+		if (IsPointBuffer(list[0]) && list[0].Stride() == sizeof(uint32_t) && list[0].fields[3] == 0x14204u &&
+		    list[0].Base48() == completed_list.address && first < list[0].NumRecords() &&
+		    count <= list[0].NumRecords() - first && offset <= completed_list.bytes && bytes <= completed_list.bytes - offset) {
+			read_range("gs-ordered-list.bin", list[0].Base48() + offset, bytes, MaxFileBytes);
+		} else {
+			manifest.Printf("The selected list range does not match the retired cull allocation\n");
+		}
+	}
+	const auto root = UserPointer(draw, GsUser + 4u);
+	std::array<ShaderBufferResource, 3> local_views {};
+	if (read("gs-srt-views.bin", root, local_views)) {
+		const auto& mesh = local_views[1];
+		if (IsPointBuffer(mesh) && mesh.Stride() == 1u && mesh.fields[3] == 0x30005004u) {
+			read_range("gs-mesh.bin", mesh.Base48(), mesh.GetSize(), MaxOrderedPointGeometryBytes);
+		}
+		const auto& model = local_views[2];
+		if (IsPointBuffer(model) && model.GetSize() >= 64u) {
+			read_range("gs-model.bin", model.Base48(), 64u, MaxFileBytes);
+		}
+		const auto& adjustment = local_views[0];
+		if (adjusted && IsPointBuffer(adjustment) && adjustment.GetSize() >= 0x120u) {
+			read_range("gs-adjustment-0110.bin", AddOffset(adjustment.Base48(), 0x110u), 16u, MaxFileBytes);
+		}
+	}
+	std::array<uint32_t, 2> frame {};
+	if (read("gs-frame-pointer.bin", AddOffset(root, 0x30u), frame)) {
+		read_range("gs-frame-matrix-0160.bin", AddOffset(NeoPm4::DecodeAddress(frame[0], frame[1]), 0x160u),
+		           64u, MaxFileBytes);
+	}
+	const auto packed = UserPointer(draw, GsUser + (adjusted ? 6u : 8u));
+	read_range("gs-packed.bin", (packed << 4u) & ((uint64_t {1} << 48u) - 1u), (packed >> 44u) << 4u,
+	           MaxOrderedPointGeometryBytes);
+	const auto ps_root = UserPointer(draw, PsUser + 2u);
+	std::array<ShaderBufferResource, 1> constants {};
+	if (read("ps-constants-vsharp.bin", ps_root, constants) && IsPointBuffer(constants[0]) &&
+	    constants[0].GetSize() >= 0x4cu) {
+		read_range("ps-constants-0038.bin", AddOffset(constants[0].Base48(), 0x38u), 0x14u, MaxFileBytes);
+	}
+	if (read("ps-frame-pointer.bin", AddOffset(ps_root, 0x10u), frame)) {
+		read_range("ps-frame-01a0.bin", AddOffset(NeoPm4::DecodeAddress(frame[0], frame[1]), 0x1a0u),
+		           64u, MaxFileBytes);
+	}
+	if (capture_attachments && !OverlapsInterveningWrite(intervening_writes, depth, DepthBytes) &&
+		!OverlapsInterveningWrite(intervening_writes, htile, HtileBytes)) {
+		capture.ReadRange("depth-preimage.bin", depth, DepthBytes, DepthBytes);
+		capture.ReadRange("htile-preimage.bin", htile, HtileBytes, HtileBytes);
+	} else {
+		manifest.Printf("Attachment preimage deferred until the preceding atlas draw retires\n");
+	}
+	return true;
+}
+
 bool CaptureNeoWorldStandaloneDraw(const NeoQueue::IndirectDraw& indirect, uint64_t submission_guest_va,
                                    const std::array<uint32_t, 4>& args,
                                    std::span<const NeoQueue::SnapshotRange> writes) {
@@ -9024,6 +10190,9 @@ bool CaptureNeoWorldIndirectDraw(const NeoQueue::IndirectDraw& indirect, uint64_
 	const bool second_profile = draw.gs.rsrc1 == 0x022c02c9u && draw.ps.rsrc1 == 0x022c0208u;
 	const bool six_targets = draw.context.Value(Pm4::CB_TARGET_MASK) == 0x00f3ffffu;
 	const bool ps81d2 = !six_targets && draw.gs.rsrc1 == 0x022c02c8u && draw.ps.rsrc1 == 0x022c0208u;
+	const bool ps_e27b = !six_targets && draw.gs.rsrc1 == 0x022c02c8u && draw.ps.rsrc1 == 0x022c0289u;
+	const bool gs3e75 = !six_targets && NeoWorldMrt::HasGs3e75Raster(draw) &&
+	                    draw.gs_back_program_guest_va == 0u && HasWorldDepthCaptureState(draw, false, false, 6u, 0xau);
 	const bool d851 = six_targets && draw.gs.rsrc1 == 0x022c02cau && draw.ps.rsrc1 == 0x022c02c6u;
 	const bool ps129b = six_targets && draw.gs.rsrc1 == 0x022c02c9u && draw.ps.rsrc1 == 0x022c02cdu;
 	const bool psffd6 = six_targets && draw.gs.rsrc1 == 0x022c02c9u && draw.ps.rsrc1 == 0x022c020au;
@@ -9033,35 +10202,43 @@ bool CaptureNeoWorldIndirectDraw(const NeoQueue::IndirectDraw& indirect, uint64_
 	const bool ps_a93a = six_targets && draw.gs.rsrc1 == 0x022c02d0u && draw.ps.rsrc1 == 0x022c0316u;
 	const bool ps1c4c = six_targets && draw.gs.rsrc1 == 0x022c0311u && draw.ps.rsrc1 == 0x022c0314u;
 	const bool ps5a3d = six_targets && draw.gs.rsrc1 == 0x022c02d1u && draw.ps.rsrc1 == 0x022c0314u;
+	const bool ps_1e5e = six_targets && draw.gs.rsrc1 == 0x022c02cau && draw.ps.rsrc1 == 0x022c02cdu;
 	const bool ps_c939 = HasWorldC939CaptureState(draw);
 	const bool ps_e959 = HasWorldE959CaptureState(draw);
 	const bool ps_fe36 = HasWorldBb19CaptureState(draw);
+	const bool ps_c222 = !draw.indices && draw.primitive_type == 1u && draw.initiator == 2u &&
+	                     draw.shader_stages == 0x82030u && draw.gs.rsrc1 == 0x022c02c7u &&
+	                     draw.gs.rsrc2 == 0x00090018u && draw.ps.rsrc1 == 0x022c030au &&
+	                     draw.ps.rsrc2 == 0x18u && draw.context.Value(Pm4::CB_TARGET_MASK) == 0x0003ffffu &&
+	                     draw.context.Value(Pm4::CB_SHADER_MASK) == 0x0003ffffu &&
+	                     draw.context.Value(Pm4::DB_DEPTH_CONTROL) == 0x00700767u &&
+	                     draw.context.Value(Pm4::SPI_PS_INPUT_ENA) == 0xb02u;
 	const bool gs53ef = !six_targets && NeoWorldMrt::HasGs53efRaster(draw) &&
 	                    NeoWorldMrt::Decode(draw, false, false, false, NeoWorldMrt::CheckedRaster::Gs53ef).has_value();
-	const size_t max_core_bytes = ((ps3448 || ps_a93a || ps5a3d || ps_c939 || ps_e959 || ps_fe36 || gs53ef) ? 3072u : ps2d3f ? 1024u : 512u) * 1024u;
-	const size_t max_texture_bytes = (ps_a93a || ps5a3d || ps_c939 || ps_e959 || ps_fe36 || gs53ef) ? 64u * 1024u * 1024u :
+	const size_t max_core_bytes = ((ps3448 || ps_a93a || ps5a3d || ps_1e5e || ps_c939 || ps_e959 || ps_fe36 || gs53ef || gs3e75) ? 3072u : ps2d3f ? 1024u : 512u) * 1024u;
+	const size_t max_texture_bytes = (ps_a93a || ps5a3d || ps_1e5e || ps_c939 || ps_e959 || ps_fe36 || ps_e27b || gs53ef || gs3e75) ? 64u * 1024u * 1024u :
 	                                 (ps2d3f || ps3448) ? 32u * 1024u * 1024u : MaxFiveTargetTextureBytes;
 	const size_t max_capture_bytes = max_core_bytes + max_texture_bytes;
 	const bool layered_12_inputs = ps_a93a || ps1c4c;
-	const auto ps_in_control = ps5a3d ? 14u : layered_12_inputs ? 12u : d851 ? 0x8008u : ps2d3f ? 11u : ps3448 ? 8u : ps129b ? 7u : (ps4a9b || psffd6) ? 6u : 5u;
-	const auto vs_out_config = ps5a3d ? 0x18u : layered_12_inputs ? 0x16u : d851 ? 0x10u : ps2d3f ? 0x14u : (ps129b || ps3448) ? 0xeu : (ps4a9b || psffd6) ? 0xau : 8u;
+	const auto ps_in_control = ps5a3d ? 14u : layered_12_inputs ? 12u : d851 ? 0x8008u : ps2d3f ? 11u : ps3448 ? 8u : ps129b ? 7u : (ps4a9b || psffd6 || ps_1e5e) ? 6u : 5u;
+	const auto vs_out_config = ps5a3d ? 0x18u : layered_12_inputs ? 0x16u : d851 ? 0x10u : ps2d3f ? 0x14u : (ps129b || ps3448) ? 0xeu : ps_1e5e ? 0xcu : (ps4a9b || psffd6) ? 0xau : 8u;
 	if (!Config::GraphicsDebugDumpEnabled() || draw.location.header != 0xc0032400u ||
-	    !(first_profile || (!six_targets && second_profile) || ps81d2 || d851 || ps129b || ps4a9b || psffd6 || ps2d3f || ps3448 || layered_12_inputs || ps5a3d || ps_c939 || ps_e959 || ps_fe36 || gs53ef) ||
-	    (!ps_c939 && !ps_e959 && !ps_fe36 && !gs53ef && !HasWorldDepthCaptureState(draw, false, six_targets, ps_in_control, vs_out_config, ps4a9b, ps81d2, ps3448, layered_12_inputs, ps5a3d)) ||
+	    !(first_profile || (!six_targets && second_profile) || ps81d2 || d851 || ps129b || ps4a9b || psffd6 || ps2d3f || ps3448 || layered_12_inputs || ps5a3d || ps_1e5e || ps_c939 || ps_e959 || ps_fe36 || ps_c222 || ps_e27b || gs53ef || gs3e75) ||
+	    (!ps_c939 && !ps_e959 && !ps_fe36 && !ps_c222 && !gs53ef && !gs3e75 && !HasWorldDepthCaptureState(draw, false, six_targets, ps_in_control, vs_out_config, ps4a9b, ps81d2, ps3448, layered_12_inputs, ps5a3d, false, false, ps_e27b)) ||
 	    count == 0u || count > 128u || instances != 1u || first_vertex != 0u || first_instance != 0u ||
 	    completed_list.address == 0u || completed_list.address >= AddressLimit || completed_list.bytes == 0u ||
 	    completed_list.bytes > AddressLimit - completed_list.address) {
 		return false;
 	}
-	const size_t gs_dwords = gs53ef ? 1900u : ps1c4c ? 1456u : ps_fe36 ? 1148u : ps_e959 ? 416u : ps_c939 ? 948u : ps5a3d ? 1528u : ps_a93a ? 1464u : ps3448 ? 1116u : d851 ? 920u : ps129b ? 896u : ps4a9b ? 852u : ps2d3f ? 828u : psffd6 ? 800u :
-	                         (first_profile || ps81d2) ? 744u : 776u;
-	const size_t ps_limit = gs53ef ? 1328u : ps1c4c ? 8744u : ps_fe36 ? 3348u : ps_e959 ? 1236u : ps_c939 ? 1420u : ps5a3d ? 5704u : ps_a93a ? 8172u : ps3448 ? 2216u : d851 ? 1716u : ps129b ? 1652u : ps4a9b ? 1088u : ps81d2 ? 1048u :
-	                         ps2d3f ? 1608u : psffd6 ? 1168u : six_targets ? 1152u : first_profile ? 1084u : 1304u;
-	const uint64_t gs_hash = gs53ef ? 0x53ef21894c7c1274ull : ps1c4c ? 0xec56daa5d53ac66dull : ps_fe36 ? 0xbb19a0d0f7b394c5ull : ps_e959 ? 0x5dee8a0fab3d6184ull : ps_c939 ? 0x3ff27af30f186e57ull : ps5a3d ? 0x5a3d3359d34dd5beull : ps_a93a ? 0x7aae8c46865d41ebull : ps3448 ? 0x342b14614e0ee670ull : d851 ? 0xe27d1e5b8b4d45bcull : ps129b ? 0xbcf95e5aed849af5ull :
+	const size_t gs_dwords = gs3e75 ? 744u : ps_c222 ? 548u : gs53ef ? 1900u : ps1c4c ? 1456u : ps_fe36 ? 1148u : ps_e959 ? 416u : ps_c939 ? 948u : ps5a3d ? 1528u : ps_a93a ? 1464u : ps3448 ? 1116u : d851 ? 920u : ps129b ? 896u : ps4a9b ? 852u : ps2d3f ? 828u : psffd6 ? 800u :
+	                         (first_profile || ps81d2 || ps_e27b) ? 744u : 776u;
+	const size_t ps_limit = gs3e75 ? NeoWorldMrt::PaletteColorDiagnosticPsWords : ps_1e5e ? 1548u : ps_c222 ? 796u : gs53ef ? 1328u : ps1c4c ? 8744u : ps_fe36 ? 3348u : ps_e959 ? 1236u : ps_c939 ? 1420u : ps5a3d ? 5704u : ps_a93a ? 8172u : ps3448 ? 2216u : d851 ? 1716u : ps129b ? 1652u : ps4a9b ? 1088u : ps81d2 ? 1048u :
+	                         ps2d3f ? 1608u : psffd6 ? 1168u : ps_e27b ? 1224u : six_targets ? 1152u : first_profile ? 1084u : 1304u;
+	const uint64_t gs_hash = gs3e75 ? IndirectPaletteColorGeometry : ps_1e5e ? 0xe07531e14f225d0eull : ps_c222 ? 0xeaf9c3901fcbf430ull : gs53ef ? 0x53ef21894c7c1274ull : ps1c4c ? 0xec56daa5d53ac66dull : ps_fe36 ? 0xbb19a0d0f7b394c5ull : ps_e959 ? 0x5dee8a0fab3d6184ull : ps_c939 ? 0x3ff27af30f186e57ull : ps5a3d ? 0x5a3d3359d34dd5beull : ps_a93a ? 0x7aae8c46865d41ebull : ps3448 ? 0x342b14614e0ee670ull : d851 ? 0xe27d1e5b8b4d45bcull : ps129b ? 0xbcf95e5aed849af5ull :
 	                         ps4a9b ? 0x8166bde52e4c82edull :
 	                         ps2d3f ? 0x578966a67feaa6c8ull :
 	                         psffd6 ? 0x6bf1fe7c3a6f6c95ull :
-	                         (first_profile || ps81d2) ? 0x85419e1f6c0ee832ull : 0xe09c2407bf11cb83ull;
+	                         (first_profile || ps81d2 || ps_e27b) ? 0x85419e1f6c0ee832ull : 0xe09c2407bf11cb83ull;
 	const auto overlaps_write = [&](uint64_t address, size_t bytes) {
 		return OverlapsInterveningWrite(intervening_writes, address, bytes);
 	};
@@ -9079,10 +10256,10 @@ bool CaptureNeoWorldIndirectDraw(const NeoQueue::IndirectDraw& indirect, uint64_
 	const auto ps = ShaderCopyGuestProgram(draw.ps.program_guest_va, ps_limit);
 	const bool ps112b = ps5a3d && ps && ps->hash == 0x112b05da1d311ec0ull;
 	const auto ps_dwords = ps112b ? 5340u : ps_limit;
-	const uint64_t ps_hash = gs53ef ? 0xb402b103a919a082ull : ps1c4c ? 0x1c4c15c7b1b44579ull : ps_fe36 ? 0xfe3680850f459948ull : ps_e959 ? 0xe959808e4ba55f2full : ps_c939 ? 0xc9396f8584b6a37cull : ps112b ? 0x112b05da1d311ec0ull : ps5a3d ? 0x3716055a6324671bull : ps_a93a ? 0xa93a01d40f2ecde0ull : ps3448 ? 0x3448f2849aa73ae4ull : d851 ? 0xd851fce49f15a875ull : ps129b ? 0x129b9a4d9a8fca03ull :
+	const uint64_t ps_hash = gs3e75 ? NeoWorldMrt::PaletteColorDiagnosticPsHash : ps_1e5e ? 0x1e5e23667af7c393ull : ps_c222 ? 0xc22274826c6e23abull : gs53ef ? 0xb402b103a919a082ull : ps1c4c ? 0x1c4c15c7b1b44579ull : ps_fe36 ? 0xfe3680850f459948ull : ps_e959 ? 0xe959808e4ba55f2full : ps_c939 ? 0xc9396f8584b6a37cull : ps112b ? 0x112b05da1d311ec0ull : ps5a3d ? 0x3716055a6324671bull : ps_a93a ? 0xa93a01d40f2ecde0ull : ps3448 ? 0x3448f2849aa73ae4ull : d851 ? 0xd851fce49f15a875ull : ps129b ? 0x129b9a4d9a8fca03ull :
 	                         ps4a9b ? 0x4a9b0805e69898b5ull : ps81d2 ? 0x81d2bc6af84295e6ull :
 	                         ps2d3f ? 0x2d3f6d3f7dd75b0aull :
-	                         psffd6 ? 0xffd6220c2f6cc3f8ull :
+	                         psffd6 ? 0xffd6220c2f6cc3f8ull : ps_e27b ? 0xe27bcc1c18ec99acull :
 	                         six_targets ? 0x3590e9cae3667829ull :
 	                         first_profile ? 0x8403aafa7d30950dull : 0x317a8fb83ac12c49ull;
 	if (!gs || !ps || gs->hash != gs_hash || ps->hash != ps_hash || gs->words.size() != gs_dwords ||
@@ -9199,6 +10376,10 @@ bool CaptureNeoWorldIndirectDraw(const NeoQueue::IndirectDraw& indirect, uint64_
 	if (ps1c4c) {
 		return finish(true);
 	}
+	if (ps_1e5e) {
+		CaptureWorldE075Resources(capture, draw, earlier, textures, clusters);
+		return finish(true);
+	}
 	if (gs53ef) {
 		CaptureWorld53efGeometry(capture, draw, earlier, textures);
 		CaptureWindWorldPixelInputs(capture, draw, earlier, textures, Gs53efPixel);
@@ -9210,6 +10391,10 @@ bool CaptureNeoWorldIndirectDraw(const NeoQueue::IndirectDraw& indirect, uint64_
 	}
 	if (ps_e959) {
 		CaptureWorldE959Resources(capture, draw, earlier, textures);
+		return finish(true);
+	}
+	if (ps_c222) {
+		CaptureWorldEaf9Resources(capture, draw, earlier, textures);
 		return finish(true);
 	}
 	if (ps5a3d) {
