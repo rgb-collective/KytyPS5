@@ -438,14 +438,17 @@ private:
 			SetFailure(failure_reason, FailureReason::FixedMapViewFailed);
 			return false;
 		}
+		Common::HostMappingsChanged();
 		return true;
 	}
 
 	// Replace the file view atomically instead of exposing an unmapped hole in the
 	// process-lifetime guest reservation.
 	static bool UnmapViewPreservePlaceholder(void* vaddr, uint64_t size) {
-		return mmap(vaddr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) !=
-		       MAP_FAILED;
+		const bool replaced =
+		    mmap(vaddr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED;
+		Common::HostMappingsChanged();
+		return replaced;
 	}
 
 	int m_fd = -1;
@@ -1146,6 +1149,7 @@ private:
 		void* ptr = mmap(reinterpret_cast<void*>(vaddr), size, PROT_NONE,
 		                 MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 		EXIT_IF(ptr == MAP_FAILED);
+		Common::HostMappingsChanged();
 #else
 		(void)vaddr;
 		(void)size;

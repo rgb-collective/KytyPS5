@@ -1,4 +1,5 @@
 #include "common/common.h"
+#include "common/hostMappings.h"
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_LINUX
 // #error "KYTY_PLATFORM != KYTY_PLATFORM_LINUX"
@@ -43,19 +44,24 @@ bool AllocFixed(uint64_t address, uint64_t size, Mode mode) {
 		munmap(ptr, size);
 		return false;
 	}
+	Common::HostMappingsChanged();
 	return ptr != MAP_FAILED;
 }
 
 bool Free(uint64_t address, uint64_t size) {
-	return munmap(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), size) == 0;
+	const bool freed = munmap(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), size) == 0;
+	Common::HostMappingsChanged();
+	return freed;
 }
 
 bool Protect(uint64_t address, uint64_t size, Mode mode) {
 	const auto addr       = static_cast<uintptr_t>(address);
 	const auto page_start = addr >> 12u;
 	const auto page_end   = (addr + size - 1) >> 12u;
-	return mprotect(reinterpret_cast<void*>(page_start << 12u), (page_end - page_start + 1) << 12u,
-	                get_protection_flag(mode)) == 0;
+	const bool changed = mprotect(reinterpret_cast<void*>(page_start << 12u),
+	                              (page_end - page_start + 1) << 12u, get_protection_flag(mode)) == 0;
+	Common::HostMappingsChanged();
+	return changed;
 }
 
 bool FlushInstructionCache(uint64_t /*address*/, uint64_t /*size*/) {

@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "common/fpEnv.h"
 #include "common/hostException.h"
+#include "common/hostStall.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "common/stringUtils.h"
@@ -509,12 +510,27 @@ static void SchedulerBackoffOnce() {
 #endif
 }
 
-// A guest signal queued as a special user APC runs only when the sleep returns.
+// A guest signal queued as a special user APC runs only when the sleep returns. A long sleep does
+// not count host stalls (see common/hostStall.h): shader compiles from 100 ms, and from one second,
+// which only watchdogs and idle loops sleep, all the time the GPU thread is busy. Shorter sleeps
+// keep their exact timing.
 static void SleepNanoInSlices(uint64_t nanoseconds) {
-	constexpr uint64_t slice_nanos = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
-	const auto         start       = Common::SteadyNs();
-	for (uint64_t slept = 0; slept < nanoseconds; slept = Common::SteadyNs() - start) {
+	constexpr uint64_t slice_nanos  = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
+	constexpr uint64_t compile_from = 100'000'000ull;
+	constexpr uint64_t busy_from    = 1'000'000'000ull;
+	const auto*        tracker      = nanoseconds >= busy_from      ? &Common::HostStall::g_gpu_busy
+	                                  : nanoseconds >= compile_from ? &Common::HostStall::g_compile
+	                                                                : nullptr;
+	const auto start            = Common::SteadyNs();
+	const auto stalled_at_start = tracker != nullptr ? tracker->TotalNs() : 0;
+	for (uint64_t slept = 0; slept < nanoseconds;) {
 		Common::Thread::SleepNano(std::min(nanoseconds - slept, slice_nanos));
+		const auto elapsed = Common::SteadyNs() - start;
+		const auto stalled = tracker != nullptr ? tracker->TotalNs() - stalled_at_start : 0;
+		slept              = elapsed > stalled ? elapsed - stalled : 0;
+		// The GPU thread also counts as busy while it waits, so a sleep that leaves out its time
+		// is bounded: three times over is past what a watchdog takes for a suspension.
+		if (tracker == &Common::HostStall::g_gpu_busy && elapsed >= nanoseconds * 3u) break;
 	}
 }
 

@@ -7,6 +7,8 @@
 #if KYTY_ENABLE_NEO_RENDERER && defined(NEO_RENDERER_HAS_DIRECT)
 
 #include "common/emulatorConfig.h"
+#include "common/hostMappings.h"
+#include "common/hostStall.h"
 #include "graphics/guest_gpu/neoGraphics.h"
 #include "graphics/guest_gpu/neoQueue.h"
 #include "graphics/guest_gpu/pm4.h"
@@ -90,6 +92,24 @@ struct State {
 	bool                                                               describe   = false;
 	// What has been recorded since the last flush, kept while operations are described.
 	std::vector<std::string>                                           recorded;
+	// User data of the last dispatch, for the buffers it names when it fails.
+	std::array<uint32_t, 16>                                           last_user {};
+	// The last few dispatches: program, counts and user data.
+	struct Launched {
+		uint64_t                 hash;
+		std::array<uint32_t, 3>  counts;
+		std::array<uint32_t, 16> user;
+	};
+	std::vector<Launched>                                              launched;
+	// KYTY_NEO_DIRECT_PACKETS=<program hash>,...: the guest packets that follow each dispatch of
+	// one of these programs are listed, to see what the guest puts between dependent launches.
+	std::vector<uint64_t>                                              watched;
+	// Diagnostics: programs whose dispatches are each submitted alone, or each followed by a barrier.
+	std::vector<uint64_t>                                              alone;
+	std::vector<uint64_t>                                              ordered;
+	std::set<uint64_t>                                                 dumped;
+	int                                                                packets_left  = 0;
+	int                                                                packets_total = 0;
 	std::unordered_set<uint64_t>                                       proven;
 	bool                                                               pending    = false;
 	std::unordered_map<uint64_t, std::optional<GuestShaderProgram>>    programs;
@@ -189,6 +209,48 @@ void Record(std::string op) {
 
 // Writes what the failed submission held next to the frame dumps.
 void DumpRecorded() {
+	if (!g.dump_dir.empty()) {
+		// The last dispatches and what their user data points at, taken as buffer descriptors.
+		auto* list = std::fopen((g.dump_dir + "/failed-user.txt").c_str(), "w");
+		for (size_t index = 0; index < g.launched.size(); ++index) {
+			const auto& launch = g.launched[index];
+			if (list != nullptr) {
+				std::fprintf(list, "%zu: %016llx %ux%ux%u", index, static_cast<unsigned long long>(launch.hash),
+				             launch.counts[0], launch.counts[1], launch.counts[2]);
+				for (const auto value: launch.user) {
+					std::fprintf(list, " %#x", value);
+				}
+				std::fprintf(list, "\n");
+			}
+			for (size_t slot = 0; slot + 1 < launch.user.size(); ++slot) {
+				const auto address = launch.user[slot] | (uint64_t {launch.user[slot + 1] & 0xffu} << 32u);
+				if (address < 0x100000000ull) {
+					continue;
+				}
+				std::vector<uint8_t> piece(size_t {1} << 16u);
+				std::FILE*           file = nullptr;
+				for (uint64_t done = 0; done < (uint64_t {4} << 20u); done += piece.size()) {
+					if (!LibKernel::Memory::TryCopyGuestMemory(address + done, piece.data(), piece.size())) {
+						break;
+					}
+					if (file == nullptr) {
+						file = std::fopen(
+						    fmt::format("{}/failed-{}-user{}-{:x}.bin", g.dump_dir, index, slot, address).c_str(), "wb");
+						if (file == nullptr) {
+							break;
+						}
+					}
+					std::fwrite(piece.data(), 1, piece.size(), file);
+				}
+				if (file != nullptr) {
+					std::fclose(file);
+				}
+			}
+		}
+		if (list != nullptr) {
+			std::fclose(list);
+		}
+	}
 	if (g.recorded.empty()) {
 		return;
 	}
@@ -211,6 +273,23 @@ void EnsureOpen() {
 	g.flush_each = std::getenv("KYTY_NEO_DIRECT_FLUSH_EACH") != nullptr;
 	g.log_ops    = std::getenv("KYTY_NEO_DIRECT_LOG") != nullptr;
 	g.prove      = std::getenv("KYTY_NEO_DIRECT_PROVE") != nullptr;
+	const auto hashes = [](const char* name) {
+		std::vector<uint64_t> list;
+		if (const char* text = std::getenv(name)) {
+			for (const char* at = text; *at != '\0';) {
+				char* end = nullptr;
+				list.push_back(std::strtoull(at, &end, 16));
+				if (end == at) {
+					break;
+				}
+				at = *end == ',' ? end + 1 : end;
+			}
+		}
+		return list;
+	};
+	g.watched = hashes("KYTY_NEO_DIRECT_PACKETS");
+	g.alone   = hashes("KYTY_NEO_DIRECT_ALONE");
+	g.ordered = hashes("KYTY_NEO_DIRECT_ORDERED");
 	g.describe   = g.log_ops || g.flush_each || g.prove;
 	if (const char* dir = std::getenv("KYTY_NEO_DIRECT_DUMP")) {
 		g.dump_dir = dir;
@@ -226,6 +305,7 @@ void EnsureOpen() {
 	if (g.direct == nullptr) {
 		StopNeoGuest(fmt::format("direct drive could not open the Radeon: {}", error.data()));
 	}
+	neo_direct_set_memory_epoch(g.direct, +[]() -> uint64_t { return Common::HostMappingEpoch(); });
 	neo_direct_set_memory_guard(
 	    g.direct, +[]() -> bool { return LibKernel::Memory::TryHoldGuestMappings(); },
 	    +[]() { LibKernel::Memory::ReleaseGuestMappings(); });
@@ -407,6 +487,11 @@ bool IsPassedShaderRegister(uint32_t offset) {
 	// Each stage's resource and user data registers, and the user data addresses that the GS and HS
 	// stages take ahead of them. The wave limit and CU mask registers stay this GPU's own.
 	if (offset == 0x82u || offset == 0x83u || offset == 0x102u || offset == 0x103u) {
+		return true;
+	}
+	// Compute programs keep their scratch in a guest buffer whose address they read themselves.
+	// This register lays that buffer out in per-wave pieces, and the GPU hands each wave its own.
+	if (offset == Pm4::COMPUTE_TMPRING_SIZE) {
 		return true;
 	}
 	for (const auto low: StageProgramRegisters) {
@@ -596,9 +681,13 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 	if (!Driving()) {
 		return;
 	}
-	if (program->scratch_size_dwords != 0) {
-		ReportOnce(fmt::format("compute program {:016x} asks for {} scratch DWORDs, which are not provided",
+	if (program->scratch_size_dwords != 0 && (sh.Or(Pm4::COMPUTE_TMPRING_SIZE) >> 12u) == 0) {
+		ReportOnce(fmt::format("compute program {:016x} asks for {} scratch DWORDs, and the guest laid out none",
 		                       program->hash, program->scratch_size_dwords));
+	}
+	if (program->scratch_size_dwords != 0 && g.prove) {
+		ReportOnce(fmt::format("compute program {:016x} asks for {} scratch DWORDs; the guest's scratch layout is {:#x}",
+		                       program->hash, program->scratch_size_dwords, sh.Or(Pm4::COMPUTE_TMPRING_SIZE)));
 	}
 	std::array<NeoDirectReg, 16> user {};
 	size_t                       user_count = 0;
@@ -624,6 +713,24 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 	    .args_va    = args,
 	};
 	const bool            prove = ProveBefore(program->hash);
+	g.last_user.fill(0);
+	for (size_t index = 0; index < user_count; ++index) {
+		g.last_user[user[index].offset] = user[index].value;
+	}
+	if (g.launched.size() >= 4) {
+		g.launched.erase(g.launched.begin());
+	}
+	g.launched.push_back({program->hash, counts, g.last_user});
+	if (std::ranges::find(g.watched, program->hash) != g.watched.end() && g.packets_total < 6000) {
+		g.packets_left = 40;
+		Log("packets: dispatch {:016x} {}x{}x{} initiator {:#x}", program->hash, counts[0], counts[1], counts[2],
+		    initiator);
+	}
+	if (g.flush_each) {
+		for (size_t index = 0; index < user_count; ++index) {
+			g.last_op += fmt::format(" user{}={:#x}", user[index].offset, user[index].value);
+		}
+	}
 	if (prove) {
 		DumpProgram(*program);
 		// The work before has run, so launch arguments that it computed can be read now.
@@ -631,8 +738,10 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 		if (indirect && LibKernel::Memory::TryCopyGuestMemory(args, counted.data(), sizeof(counted))) {
 			g.last_op += fmt::format(" (arguments now {}x{}x{})", counted[0], counted[1], counted[2]);
 		}
-		for (size_t index = 0; index < user_count; ++index) {
-			g.last_op += fmt::format(" user{}={:#x}", user[index].offset, user[index].value);
+		if (!g.flush_each) {
+			for (size_t index = 0; index < user_count; ++index) {
+				g.last_op += fmt::format(" user{}={:#x}", user[index].offset, user[index].value);
+			}
 		}
 		Log("on trial: {}", g.last_op);
 	}
@@ -644,7 +753,16 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 		return;
 	}
 	Check(status, error, "dispatch");
-	AfterLaunch(prove);
+	const auto listed = [&](const std::vector<uint64_t>& list) {
+		return std::ranges::find(list, program->hash) != list.end();
+	};
+	if ((listed(g.watched) || listed(g.alone) || listed(g.ordered)) && g.dumped.insert(program->hash).second) {
+		DumpProgram(*program);
+	}
+	if (Driving() && listed(g.ordered)) {
+		neo_direct_barrier(g.direct);
+	}
+	AfterLaunch(prove || listed(g.alone));
 }
 
 void WritePpm(const std::string& path, const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t step) {
@@ -1338,6 +1456,15 @@ private:
 		const auto opcode  = (header >> 8u) & 0xffu;
 		const auto flags   = header & 0xffu;
 		size_t     advance = size;
+		if (g.packets_left > 0 && opcode != Pm4::IT_DISPATCH_DIRECT) {
+			--g.packets_left;
+			++g.packets_total;
+			std::string line = fmt::format("packets: {:#04x} flags {:#x} at {:#x}+{:#x}:", opcode, flags, base, start);
+			for (size_t index = 0; index < std::min<size_t>(body.size(), 8); ++index) {
+				line += fmt::format(" {:08x}", body[index]);
+			}
+			Log("{}", line);
+		}
 		switch (opcode) {
 			case Pm4::IT_NOP:
 			case Pm4::IT_CONTEXT_CONTROL:
@@ -1595,7 +1722,9 @@ Mode GetMode() {
 
 void SubmitGraphics(std::stop_token stop, const QueuedGraphics& submitted, NeoEngineQueue& engine) {
 	EnsureOpen();
-	const Activity activity("running a graphics submission");
+	// A frame can take this path longer than the game lets its render thread go quiet.
+	const Common::HostStall::Scope busy(Common::HostStall::g_gpu_busy);
+	const Activity                 activity("running a graphics submission");
 	++g.census.submissions;
 	g.programs.clear();
 	std::vector<uint32_t> commands(submitted.dword_count);
