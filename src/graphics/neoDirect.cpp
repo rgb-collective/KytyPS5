@@ -47,10 +47,20 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 struct Target {
-	uint32_t info    = 0;
-	uint32_t attrib2 = 0;
-	uint32_t attrib3 = 0;
-	uint64_t frame   = 0;
+	uint32_t info        = 0;
+	uint32_t attrib2     = 0;
+	uint32_t attrib3     = 0;
+	uint64_t frame       = 0;
+	uint64_t dcc         = 0;
+	uint32_t dcc_control = 0;
+
+	// The color-compression metadata and the T# word 6 fields that read the surface as it was
+	// written: block sizes, pipe alignment, compression enabled, alpha in the high bits.
+	[[nodiscard]] uint64_t Meta() const { return (info & (1u << 28u)) != 0 ? dcc : 0; }
+	[[nodiscard]] uint32_t MetaBits() const {
+		return (((dcc_control >> 2u) & 3u) << 15u) | (((dcc_control >> 5u) & 3u) << 17u) |
+		       (((attrib3 >> 30u) & 1u) << 19u) | (1u << 21u) | (1u << 22u);
+	}
 };
 
 struct Census {
@@ -143,6 +153,18 @@ void EnsureOpen() {
 	Log("driving the Radeon with guest memory at guest addresses");
 }
 
+// All recorded GPU work has completed: the CPU sees its results, and what waited for them goes out.
+void AfterFlush() {
+	g.pending = false;
+	g.overlay.clear();
+	++g.census.flushes;
+	for (const auto& [event, context]: std::exchange(g.interrupts, {})) {
+		if (!AgcDriver::TriggerNeoGraphicsEop(event, context)) {
+			Log("the guest refused interrupt event {:#x} context {:#x}", event, context);
+		}
+	}
+}
+
 // Completes all recorded GPU work, so that its results are in guest memory.
 void Flush(const char* why) {
 	if (!Driving() || !g.pending) {
@@ -153,14 +175,7 @@ void Flush(const char* why) {
 		StopNeoGuest(fmt::format("direct drive stopped at {}: {} (last operation: {})", why, error.data(),
 		                         g.last_op));
 	}
-	g.pending = false;
-	g.overlay.clear();
-	++g.census.flushes;
-	for (const auto& [event, context]: std::exchange(g.interrupts, {})) {
-		if (!AgcDriver::TriggerNeoGraphicsEop(event, context)) {
-			Log("the guest refused interrupt event {:#x} context {:#x}", event, context);
-		}
-	}
+	AfterFlush();
 }
 
 const GuestShaderProgram* Program(uint64_t address) {
@@ -262,9 +277,15 @@ void TrackTargets(const Shadow& context) {
 		}
 		const auto address = (uint64_t {base} << 8u) |
 		                     (uint64_t {context.Or(Pm4::CB_COLOR0_BASE_EXT + slot) & 0xffu} << 40u);
+		// CB_COLOR0_DCC_BASE and its extension, and CB_COLOR0_DCC_CONTROL.
+		const auto dcc = (uint64_t {context.Or(0x325u + slot * 15u)} << 8u) |
+		                 (uint64_t {context.Or(0x3a8u + slot) & 0xffu} << 40u);
 		g.targets[address] = Target {context.Or(Pm4::CB_COLOR0_INFO + slot * 15u),
 		                             context.Or(Pm4::CB_COLOR0_ATTRIB2 + slot),
-		                             context.Or(Pm4::CB_COLOR0_ATTRIB3 + slot), g.frames};
+		                             context.Or(Pm4::CB_COLOR0_ATTRIB3 + slot),
+		                             g.frames,
+		                             dcc,
+		                             context.Or(0x31eu + slot * 15u)};
 	}
 }
 
@@ -389,6 +410,30 @@ void DumpState(const QueueState& state, std::span<const uint32_t> packet) {
 		for (uint32_t offset = 0; offset < bank->Size(); ++offset) {
 			if (const auto value = bank->Get(offset)) {
 				fmt::print(file, "{} {:#05x} {:#010x}\n", name, offset, *value);
+			}
+		}
+	}
+	// What the user data points at, read both as a plain address and as the packed form the
+	// guest's programs unpack (address in 16-byte units below bit 44).
+	for (const uint32_t base: {Pm4::SPI_SHADER_PGM_LO_PS + 4u, Pm4::SPI_SHADER_PGM_LO_GS + 4u}) {
+		for (uint32_t slot = 0; slot + 1 < 16; ++slot) {
+			const auto low  = state.shader.Get(base + slot);
+			const auto high = state.shader.Get(base + slot + 1);
+			if (!low || !high) {
+				continue;
+			}
+			const auto value = uint64_t {*low} | (uint64_t {*high} << 32u);
+			for (const uint64_t address: {value, (value & ((uint64_t {1} << 44u) - 1u)) << 4u}) {
+				std::array<uint32_t, 256> words {};
+				if (address < 0x100000000ull || address >= (uint64_t {1} << 44u) ||
+				    !LibKernel::Memory::TryCopyGuestMemory(address, words.data(), sizeof(words))) {
+					continue;
+				}
+				fmt::print(file, "sh {:#05x} -> {:#x}:", base + slot, address);
+				for (const auto word: words) {
+					fmt::print(file, " {:08x}", word);
+				}
+				fmt::print(file, "\n");
 			}
 		}
 	}
@@ -568,16 +613,18 @@ void ConvertRows(const std::vector<uint32_t>& raw, uint32_t format, uint32_t swa
 	}
 }
 
-bool ReadSurface(uint64_t address, uint32_t width, uint32_t height, uint32_t sw_mode, std::vector<uint32_t>& raw) {
+bool ReadSurface(uint64_t address, uint32_t width, uint32_t height, uint32_t sw_mode, uint64_t meta,
+                 uint32_t meta_bits, std::vector<uint32_t>& raw) {
 	raw.assign(size_t {width} * height, 0);
 	std::array<char, 512> error {};
-	if (neo_direct_read_surface(g.direct, address, width, height, sw_mode, raw.data(), error.data(), error.size()) !=
+	if (neo_direct_read_surface(g.direct, address, width, height, sw_mode, meta, meta_bits, raw.data(), error.data(),
+	                            error.size()) !=
 	    0) {
 		g.error = fmt::format("reading the surface at {:#x}: {}", address, error.data());
 		return false;
 	}
-	g.pending = false;
-	++g.census.flushes;
+	// The readback ran behind everything recorded before it.
+	AfterFlush();
 	return true;
 }
 
@@ -599,7 +646,7 @@ void DumpTargets() {
 			continue;
 		}
 		std::vector<uint32_t> raw;
-		if (!ReadSurface(address, width, height, mode, raw)) {
+		if (!ReadSurface(address, width, height, mode, target.Meta(), target.MetaBits(), raw)) {
 			Log("{}", g.error);
 			g.error.clear();
 			return;
@@ -616,8 +663,37 @@ void DumpTargets() {
 	}
 }
 
+// KYTY_NEO_DIRECT_PEEK=<address>:<bytes>: writes that guest memory to the dump directory at every
+// 16th flip, to look at what a surface's neighbours hold.
+void PeekMemory() {
+	static const std::pair<uint64_t, uint64_t> range = [] {
+		std::pair<uint64_t, uint64_t> out {};
+		if (const char* text = std::getenv("KYTY_NEO_DIRECT_PEEK")) {
+			char* end = nullptr;
+			out.first = std::strtoull(text, &end, 0);
+			if (end != nullptr && *end == ':') {
+				out.second = std::strtoull(end + 1, nullptr, 0);
+			}
+		}
+		return out;
+	}();
+	if (range.second == 0 || g.dump_dir.empty() || g.frames % 16u != 0) {
+		return;
+	}
+	std::vector<uint8_t> bytes(range.second);
+	if (!LibKernel::Memory::TryCopyGuestMemory(range.first, bytes.data(), bytes.size())) {
+		return;
+	}
+	if (FILE* file = std::fopen(fmt::format("{}/peek-{:05}-{:x}.bin", g.dump_dir, g.frames, range.first).c_str(), "wb")) {
+		std::fwrite(bytes.data(), 1, bytes.size(), file);
+		std::fclose(file);
+	}
+}
+
 bool DoFlip(const NeoQueue::Flip& flip) {
-	Flush("a flip");
+	if (!Driving()) {
+		Flush("a flip");
+	}
 	const auto info = VideoOut::VideoOutDescribeNeoBuffer(flip.handle, flip.index);
 	if (!info) {
 		g.error = fmt::format("flip names VideoOut handle {} buffer {}, which is not registered", flip.handle,
@@ -636,7 +712,11 @@ bool DoFlip(const NeoQueue::Flip& flip) {
 		uint32_t   mode   = info->tiling_mode == 0 ? 0x1bu : 0u;
 		uint32_t   format = Color2_10_10_10;
 		uint32_t   swap   = 0;
+		uint64_t   meta      = 0;
+		uint32_t   meta_bits = 0;
 		if (target != g.targets.end()) {
+			meta      = target->second.Meta();
+			meta_bits = target->second.MetaBits();
 			mode   = (target->second.attrib3 >> 14u) & 0x1fu;
 			format = (target->second.info >> 2u) & 0x1fu;
 			swap   = (target->second.info >> 11u) & 3u;
@@ -646,7 +726,7 @@ bool DoFlip(const NeoQueue::Flip& flip) {
 			source = fmt::format("no draw named it as a target; assuming format {:#x}, mode {:#x}", format, mode);
 		}
 		std::vector<uint32_t> raw;
-		if (!ReadSurface(info->address, info->width, info->height, mode, raw)) {
+		if (!ReadSurface(info->address, info->width, info->height, mode, meta, meta_bits, raw)) {
 			return false;
 		}
 		nonzero = static_cast<uint64_t>(std::ranges::count_if(raw, [](uint32_t value) { return value != 0; }));
@@ -663,7 +743,7 @@ bool DoFlip(const NeoQueue::Flip& flip) {
 		}
 		if (!g.dump_dir.empty()) {
 			WritePpm(fmt::format("{}/flip-latest.ppm", g.dump_dir), rgba.data(), info->width, info->height, 2);
-			if (g.frames % 10u == 1u || nonzero != 0) {
+			if (g.frames % 20u == 1u) {
 				WritePpm(fmt::format("{}/flip-{:05}.ppm", g.dump_dir, g.frames), rgba.data(), info->width,
 				         info->height, 4);
 			}
@@ -676,6 +756,7 @@ bool DoFlip(const NeoQueue::Flip& flip) {
 		return false;
 	}
 	g.flip = NeoQueue::WaitForFlip {flip.label, flip.index};
+	PeekMemory();
 
 	NeoDirectStats stats {};
 	if (Driving()) {
