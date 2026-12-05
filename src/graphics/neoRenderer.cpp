@@ -26506,7 +26506,8 @@ void InitializeNeoGuestRenderer() {
 	}
 	const bool direct = NeoDirectDrive::GetMode() != NeoDirectDrive::Mode::Off;
 #if defined(NEO_RENDERER_HAS_DEFERRED_DRAWS)
-	neo_renderer_set_deferred_draws(g_live_renderer.get(), 1u);
+	// Direct drive issues its own submissions and does not settle, so it keeps waiting draws.
+	neo_renderer_set_deferred_draws(g_live_renderer.get(), direct ? 0u : 1u);
 #endif
 	g_live_queue = std::make_shared<NeoEngineQueue>(direct ? NeoDirectDrive::SubmitGraphics : SubmitNeoGraphics);
 	std::fputs(direct ? "Neo guest renderer initialized using direct-drive AMD commands\n"
