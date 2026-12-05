@@ -669,6 +669,14 @@ void DumpProgram(const GuestShaderProgram& program) {
 	}
 }
 
+// Keeps the programs of traced frames next to the trace, once each.
+void DumpTraced(const GuestShaderProgram* program) {
+	static std::unordered_set<uint64_t> kept;
+	if (program != nullptr && kept.insert(program->hash).second) {
+		DumpProgram(*program);
+	}
+}
+
 void AfterLaunch(bool prove = false) {
 	if (Driving()) {
 		g.pending = true;
@@ -712,6 +720,7 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 				line += fmt::format(" {:x}", sh.Or(Pm4::COMPUTE_USER_DATA_0 + slot));
 			}
 			Trace(line);
+			DumpTraced(program);
 		}
 	}
 	if (!Driving()) {
@@ -1386,6 +1395,11 @@ private:
 		}
 		if (Tracing()) {
 			TraceDraw(state, packet, bound);
+			for (const auto& program: state.bound) {
+				if (program.valid) {
+					DumpTraced(Program(program.address));
+				}
+			}
 		}
 		if (!bound) {
 			++g.census.skipped;
