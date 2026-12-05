@@ -823,6 +823,15 @@ static bool IsGuestMemoryAccessibleLocked(uint64_t vaddr, uint64_t size,
 	return true;
 }
 
+bool GuestBackingFile(int* file, uint64_t* size) {
+	if (g_guest_address_space == nullptr || g_guest_address_space->GetBackingFile() < 0) {
+		return false;
+	}
+	*file = g_guest_address_space->GetBackingFile();
+	*size = g_guest_address_space->GetBackingSize();
+	return true;
+}
+
 bool TryHoldGuestMappings() {
 	return g_memory_operation_mutex.try_lock();
 }

@@ -145,6 +145,9 @@ bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size)
 // Keeps guest mappings as they are until ReleaseGuestMappings, when it returns true. A caller that
 // hands guest memory to a device as a whole uses this, because a mapping that changes meanwhile
 // fails the handover. It does not wait: a memory operation may itself be waiting on the caller.
+// The shared memory file that every guest view of direct memory maps, and its size. A device
+// that takes the file's pages itself follows the guest's views without touching host mappings.
+[[nodiscard]] bool GuestBackingFile(int* file, uint64_t* size);
 [[nodiscard]] bool TryHoldGuestMappings();
 void               ReleaseGuestMappings();
 [[nodiscard]] bool TryCopyGuestMemory(uint64_t vaddr, void* data, uint64_t size);

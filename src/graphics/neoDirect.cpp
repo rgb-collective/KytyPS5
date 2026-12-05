@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -83,6 +84,13 @@ struct State {
 	bool                                                               opened = false;
 	bool                                                               flush_each = false;
 	bool                                                               log_ops    = false;
+	// KYTY_NEO_DIRECT_PROVE: the first launch of every program runs in a submission of its own, so
+	// that a program this GPU cannot finish is named when it stops the run.
+	bool                                                               prove      = false;
+	bool                                                               describe   = false;
+	// What has been recorded since the last flush, kept while operations are described.
+	std::vector<std::string>                                           recorded;
+	std::unordered_set<uint64_t>                                       proven;
 	bool                                                               pending    = false;
 	std::unordered_map<uint64_t, std::optional<GuestShaderProgram>>    programs;
 	std::map<uint64_t, Target>                                         targets;
@@ -110,10 +118,57 @@ bool Verbose() {
 	return Config::NeoVerboseEnabled();
 }
 
+const Clock::time_point g_started = Clock::now();
+
+double Elapsed() {
+	return std::chrono::duration<double>(Clock::now() - g_started).count();
+}
+
 template <class... Args>
 void Log(fmt::format_string<Args...> format, Args&&... args) {
 	const auto line = fmt::format(format, std::forward<Args>(args)...);
-	std::fprintf(stderr, "Neo direct: %s\n", line.c_str());
+	std::fprintf(stderr, "Neo direct: [%.1f s] %s\n", Elapsed(), line.c_str());
+}
+
+// What the queue thread is doing, for the report of a run that stops making progress.
+std::atomic<const char*> g_activity {"waiting for a submission"};
+std::atomic<uint64_t>    g_progress {0};
+
+class Activity {
+public:
+	explicit Activity(const char* what): m_previous(g_activity.exchange(what)) { ++g_progress; }
+	~Activity() {
+		g_activity = m_previous;
+		++g_progress;
+	}
+	Activity(const Activity&)            = delete;
+	Activity& operator=(const Activity&) = delete;
+
+private:
+	const char* m_previous;
+};
+
+void WatchProgress() {
+	static std::jthread watcher([](std::stop_token stop) {
+		uint64_t seen  = g_progress;
+		auto     since = Clock::now();
+		int      told  = 0;
+		while (!stop.stop_requested()) {
+			std::this_thread::sleep_for(std::chrono::seconds(1));
+			const uint64_t now = g_progress;
+			if (now != seen) {
+				seen  = now;
+				since = Clock::now();
+				told  = 0;
+				continue;
+			}
+			const auto quiet = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - since).count();
+			if (quiet >= 5 * (told + 1)) {
+				++told;
+				Log("no progress for {} s while {}", quiet, g_activity.load());
+			}
+		}
+	});
 }
 
 void ReportOnce(const std::string& message) {
@@ -126,13 +181,37 @@ bool Driving() {
 	return g.direct != nullptr;
 }
 
+void Record(std::string op) {
+	if (g.describe && g.recorded.size() < 8192) {
+		g.recorded.push_back(std::move(op));
+	}
+}
+
+// Writes what the failed submission held next to the frame dumps.
+void DumpRecorded() {
+	if (g.recorded.empty()) {
+		return;
+	}
+	const auto path = (g.dump_dir.empty() ? std::string(".") : g.dump_dir) + "/failed-submission.txt";
+	if (auto* file = std::fopen(path.c_str(), "w")) {
+		for (const auto& op: g.recorded) {
+			std::fprintf(file, "%s\n", op.c_str());
+		}
+		std::fclose(file);
+		Log("the {} operations of the failed submission are in {}", g.recorded.size(), path);
+	}
+}
+
 void EnsureOpen() {
 	if (g.opened) {
 		return;
 	}
 	g.opened     = true;
+	WatchProgress();
 	g.flush_each = std::getenv("KYTY_NEO_DIRECT_FLUSH_EACH") != nullptr;
 	g.log_ops    = std::getenv("KYTY_NEO_DIRECT_LOG") != nullptr;
+	g.prove      = std::getenv("KYTY_NEO_DIRECT_PROVE") != nullptr;
+	g.describe   = g.log_ops || g.flush_each || g.prove;
 	if (const char* dir = std::getenv("KYTY_NEO_DIRECT_DUMP")) {
 		g.dump_dir = dir;
 	}
@@ -150,12 +229,22 @@ void EnsureOpen() {
 	neo_direct_set_memory_guard(
 	    g.direct, +[]() -> bool { return LibKernel::Memory::TryHoldGuestMappings(); },
 	    +[]() { LibKernel::Memory::ReleaseGuestMappings(); });
+	int      file = -1;
+	uint64_t size = 0;
+	if (std::getenv("KYTY_NEO_DIRECT_WRAP_ONLY") == nullptr && LibKernel::Memory::GuestBackingFile(&file, &size)) {
+		if (neo_direct_set_backing(g.direct, file, size, error.data(), error.size()) == 0) {
+			Log("the Radeon maps the guest's direct memory file ({} MiB) itself", size >> 20u);
+		} else {
+			Log("the guest's direct memory file is wrapped view by view instead: {}", error.data());
+		}
+	}
 	Log("driving the Radeon with guest memory at guest addresses");
 }
 
 // All recorded GPU work has completed: the CPU sees its results, and what waited for them goes out.
 void AfterFlush() {
 	g.pending = false;
+	g.recorded.clear();
 	g.overlay.clear();
 	++g.census.flushes;
 	for (const auto& [event, context]: std::exchange(g.interrupts, {})) {
@@ -170,8 +259,10 @@ void Flush(const char* why) {
 	if (!Driving() || !g.pending) {
 		return;
 	}
+	const Activity        activity(why);
 	std::array<char, 512> error {};
 	if (neo_direct_flush(g.direct, error.data(), error.size()) != 0) {
+		DumpRecorded();
 		StopNeoGuest(fmt::format("direct drive stopped at {}: {} (last operation: {})", why, error.data(),
 		                         g.last_op));
 	}
@@ -235,6 +326,7 @@ constexpr uint32_t BankUconfig = 2;
 
 void Check(int32_t status, const std::array<char, 512>& error, std::string_view what) {
 	if (status != 0) {
+		DumpRecorded();
 		StopNeoGuest(fmt::format("direct drive: {}: {} (last operation: {})", what, error.data(), g.last_op));
 	}
 }
@@ -351,7 +443,7 @@ bool BindPrograms(QueueState& state) {
 		const auto* program = Program(address);
 		const auto  hash    = program != nullptr ? program->hash : 0;
 		auto&       bound   = state.bound[stage];
-		if (g.log_ops || g.flush_each) {
+		if (g.describe) {
 			g.last_op += fmt::format(" {:#x}:{:016x}", low, hash);
 		}
 		if (bound.valid && bound.address == address && bound.hash == hash && bound.rsrc1 == rsrc1) {
@@ -440,11 +532,34 @@ void DumpState(const QueueState& state, std::span<const uint32_t> packet) {
 	std::fclose(file);
 }
 
-void AfterLaunch() {
+// With KYTY_NEO_DIRECT_PROVE, separates the first launch of a program from the work before it.
+bool ProveBefore(uint64_t key) {
+	if (!g.prove || !Driving() || !g.proven.insert(key).second) {
+		return false;
+	}
+	const auto op = g.last_op;
+	Flush("the work before a new program");
+	g.last_op = op;
+	return true;
+}
+
+// Keeps the guest's encoding of a program that is on trial, for a look at what it does.
+void DumpProgram(const GuestShaderProgram& program) {
+	if (g.dump_dir.empty()) {
+		return;
+	}
+	const auto path = fmt::format("{}/program-{:016x}.bin", g.dump_dir, program.hash);
+	if (auto* file = std::fopen(path.c_str(), "wb")) {
+		std::fwrite(program.words.data(), sizeof(uint32_t), program.words.size(), file);
+		std::fclose(file);
+	}
+}
+
+void AfterLaunch(bool prove = false) {
 	if (Driving()) {
 		g.pending = true;
-		if (g.flush_each) {
-			Flush("a single operation");
+		if (g.flush_each || prove) {
+			Flush(prove ? "the first launch of a program" : "a single operation");
 		}
 	}
 }
@@ -468,7 +583,7 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 	const auto rsrc2 = sh.Or(Pm4::COMPUTE_PGM_RSRC1 + 1u);
 	const std::array<uint32_t, 3> threads {sh.Or(Pm4::COMPUTE_NUM_THREAD_X, 1), sh.Or(Pm4::COMPUTE_NUM_THREAD_X + 1u, 1),
 	                                       sh.Or(Pm4::COMPUTE_NUM_THREAD_X + 2u, 1)};
-	if (g.log_ops || g.flush_each) {
+	if (g.describe) {
 		g.last_op = fmt::format(
 		    "dispatch {:016x} at {:#x} rsrc {:#x}/{:#x} threads {}x{}x{} {} {}x{}x{} initiator {:#x} args {:#x}",
 		    program->hash, address, rsrc1, rsrc2, threads[0], threads[1], threads[2],
@@ -476,6 +591,7 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 		if (g.log_ops) {
 			Log("{}", g.last_op);
 		}
+		Record(g.last_op);
 	}
 	if (!Driving()) {
 		return;
@@ -507,6 +623,19 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 	    .initiator  = initiator,
 	    .args_va    = args,
 	};
+	const bool            prove = ProveBefore(program->hash);
+	if (prove) {
+		DumpProgram(*program);
+		// The work before has run, so launch arguments that it computed can be read now.
+		std::array<uint32_t, 3> counted {};
+		if (indirect && LibKernel::Memory::TryCopyGuestMemory(args, counted.data(), sizeof(counted))) {
+			g.last_op += fmt::format(" (arguments now {}x{}x{})", counted[0], counted[1], counted[2]);
+		}
+		for (size_t index = 0; index < user_count; ++index) {
+			g.last_op += fmt::format(" user{}={:#x}", user[index].offset, user[index].value);
+		}
+		Log("on trial: {}", g.last_op);
+	}
 	std::array<char, 512> error {};
 	const auto status = neo_direct_dispatch(g.direct, &native, error.data(), error.size());
 	if (status == 2) {
@@ -515,7 +644,7 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 		return;
 	}
 	Check(status, error, "dispatch");
-	AfterLaunch();
+	AfterLaunch(prove);
 }
 
 void WritePpm(const std::string& path, const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t step) {
@@ -616,6 +745,7 @@ void ConvertRows(const std::vector<uint32_t>& raw, uint32_t format, uint32_t swa
 bool ReadSurface(uint64_t address, uint32_t width, uint32_t height, uint32_t sw_mode, uint64_t meta,
                  uint32_t meta_bits, std::vector<uint32_t>& raw) {
 	raw.assign(size_t {width} * height, 0);
+	const Activity        activity("reading a frame back");
 	std::array<char, 512> error {};
 	if (neo_direct_read_surface(g.direct, address, width, height, sw_mode, meta, meta_bits, raw.data(), error.data(),
 	                            error.size()) !=
@@ -767,13 +897,14 @@ bool DoFlip(const NeoQueue::Flip& flip) {
 	const auto& p   = g.frame_census;
 	Log("frame {}: buffer {:#x} {}x{} ({}); {} of {} pixels nonzero; {} draws, {} indirect, {} indexed indirect, "
 	    "{} dispatches, {} indirect dispatches, {} skipped, {} flushes, {} releases, {} CPU writes, "
-	    "{} submissions, {} ACE; GPU {:.1f} ms in {} submits, {} programs; {:.1f} ms since the last frame",
+	    "{} submissions, {} ACE; GPU {:.1f} ms in {} submits, {} programs, memory {}+{} MiB; {:.1f} ms since the last "
+	    "frame",
 	    g.frames, info->address, info->width, info->height, source, nonzero, uint64_t {info->width} * info->height,
 	    c.draws - p.draws, c.indirect_draws - p.indirect_draws, c.indexed_indirect - p.indexed_indirect,
 	    c.dispatches - p.dispatches, c.indirect_dispatch - p.indirect_dispatch, c.skipped - p.skipped,
 	    c.flushes - p.flushes, c.releases - p.releases, c.cpu_writes - p.cpu_writes, c.submissions - p.submissions,
 	    c.ace - p.ace, static_cast<double>(stats.gpu_ns - g.frame_stats.gpu_ns) / 1e6,
-	    stats.submits - g.frame_stats.submits, stats.lowered,
+	    stats.submits - g.frame_stats.submits, stats.lowered, stats.backing_bytes >> 20u, stats.guest_bytes >> 20u,
 	    std::chrono::duration<double, std::milli>(now - g.frame_start).count());
 	g.frame_census = g.census;
 	g.frame_stats  = stats;
@@ -1031,7 +1162,7 @@ private:
 	void Draw(std::span<const uint32_t> packet) {
 		auto& state = *m_state;
 		TrackTargets(state.context);
-		if (g.log_ops || g.flush_each) {
+		if (g.describe) {
 			g.last_op = fmt::format("draw {:#010x} at {:#x}+{:#x} prim {:#x} stages {:#x}", packet[0],
 			                        m_stack.back().base, m_stack.back().offset,
 			                        state.uconfig.Or(Pm4::VGT_PRIMITIVE_TYPE),
@@ -1042,12 +1173,28 @@ private:
 		if (g.log_ops) {
 			Log("{}{}", g.last_op, bound ? "" : " (skipped)");
 		}
+		if (g.describe && bound) {
+			Record(g.last_op);
+		}
 		if (!bound) {
 			++g.census.skipped;
 			return;
 		}
+		uint64_t key = 0;
+		for (const auto& program: state.bound) {
+			key = key * 0x9e3779b97f4a7c15ull + program.hash;
+		}
+		const bool prove = ProveBefore(key);
+		if (prove) {
+			for (const auto& bound_program: state.bound) {
+				if (const auto* program = bound_program.valid ? Program(bound_program.address) : nullptr) {
+					DumpProgram(*program);
+				}
+			}
+			Log("on trial: {}", g.last_op);
+		}
 		NativePacket(packet, 1);
-		AfterLaunch();
+		AfterLaunch(prove);
 	}
 
 	void Release(std::span<const uint32_t> body) {
@@ -1060,6 +1207,7 @@ private:
 		const auto address   = Address(body[2], body[3]);
 		// Everything earlier completes on the GPU before the label or the interrupt.
 		if (Driving() && g.pending) {
+			Record("barrier");
 			neo_direct_barrier(g.direct);
 		}
 		if (address != 0 && selector != 1u && selector != 4u) {
@@ -1080,6 +1228,9 @@ private:
 	void StoreWords(uint64_t address, std::span<const uint32_t> words) {
 		if (Driving() && g.pending && (address & 3u) == 0) {
 			std::array<char, 512> error {};
+			if (g.describe) {
+				Record(fmt::format("write {} words at {:#x}, first {:#x}", words.size(), address, words[0]));
+			}
 			Check(neo_direct_write(g.direct, address, words.data(), words.size(), error.data(), error.size()), error,
 			      "ordered write");
 			for (size_t index = 0; index < words.size(); ++index) {
@@ -1097,6 +1248,9 @@ private:
 		++g.census.cpu_writes;
 		if (Driving() && g.pending) {
 			std::array<char, 512> error {};
+			if (g.describe) {
+				Record(fmt::format("copy {} bytes from {:#x} to {:#x}", bytes, source, target));
+			}
 			Check(neo_direct_copy(g.direct, source, target, bytes, error.data(), error.size()), error, "ordered copy");
 			return;
 		}
@@ -1260,6 +1414,7 @@ private:
 			case Pm4::IT_PFP_SYNC_ME:
 			case Pm4::IT_SURFACE_SYNC:
 				if (Driving() && g.pending) {
+					Record("barrier");
 					neo_direct_barrier(g.direct);
 				}
 				break;
@@ -1378,6 +1533,9 @@ private:
 	std::variant<std::monostate, MemoryWait, FlipWait, RewindWait> m_wait;
 };
 
+// How long a queue stays blocked before the work recorded so far is run for the guest to see.
+constexpr auto BlockedGrace = std::chrono::milliseconds(3);
+
 class AceTask {
 public:
 	AceTask(uint32_t queue, uint64_t address, std::vector<uint32_t> commands)
@@ -1396,6 +1554,10 @@ public:
 		}
 		if (m_interpreter->Step() == Interpreter::Outcome::Blocked) {
 			const auto waited = Clock::now() - m_blocked_since;
+			if (g.pending && waited > BlockedGrace) {
+				// The guest may be holding this queue until recorded work reaches it.
+				Flush("a blocked queue");
+			}
 			if (!m_noticed && waited > std::chrono::seconds(10)) {
 				m_noticed = true;
 				Log("{} has been blocked for 10 s on {}", m_interpreter->Describe(), m_interpreter->DescribeWait());
@@ -1433,6 +1595,7 @@ Mode GetMode() {
 
 void SubmitGraphics(std::stop_token stop, const QueuedGraphics& submitted, NeoEngineQueue& engine) {
 	EnsureOpen();
+	const Activity activity("running a graphics submission");
 	++g.census.submissions;
 	g.programs.clear();
 	std::vector<uint32_t> commands(submitted.dword_count);
@@ -1449,14 +1612,22 @@ void SubmitGraphics(std::stop_token stop, const QueuedGraphics& submitted, NeoEn
 	bool        blocked       = false;
 	bool        noticed       = false;
 	while (!stop.stop_requested()) {
+		g_activity = "running a graphics submission";
 		if (interpreter.Step() == Interpreter::Outcome::Done) {
 			break;
 		}
+		g_activity = "holding a graphics submission that the guest has blocked";
 		const auto now = Clock::now();
 		if (!blocked) {
+			++g_progress;
 			blocked       = true;
 			noticed       = false;
 			blocked_since = now;
+		}
+		if (g.pending && now - blocked_since > BlockedGrace) {
+			// The guest may be holding this queue (a REWIND it has not published, a flip it has not
+			// seen) until labels and interrupts of recorded work reach it.
+			Flush("a blocked queue");
 		}
 		if (!noticed && now - blocked_since > std::chrono::seconds(10)) {
 			noticed = true;

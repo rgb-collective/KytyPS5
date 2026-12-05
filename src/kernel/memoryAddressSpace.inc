@@ -64,7 +64,8 @@ public:
 			}
 		}
 #else
-		m_fd = static_cast<int>(syscall(SYS_memfd_create, "KytyDirectMemory", 0));
+		// Sealed against shrinking, so that a GPU can take the file's pages as buffers of its own.
+		m_fd = static_cast<int>(syscall(SYS_memfd_create, "KytyDirectMemory", MFD_ALLOW_SEALING));
 #endif
 		if (m_fd < 0) {
 			EXIT("direct-memory backing: shared fd creation failed: %d\n", errno);
@@ -73,6 +74,9 @@ public:
 			EXIT("direct-memory backing: ftruncate to %" PRIu64 " MB failed: %d\n",
 			     m_size / (1024U * 1024U), errno);
 		}
+#if !defined(__APPLE__)
+		(void)fcntl(m_fd, F_ADD_SEALS, F_SEAL_SHRINK);
+#endif
 		auto* backing = mmap(nullptr, m_size, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, 0);
 		if (backing == MAP_FAILED) {
 			EXIT("direct-memory backing: writable alias failed: %d\n", errno);
@@ -113,6 +117,15 @@ public:
 	}
 
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
+
+	// The shared memory file behind all guest views, or -1 where the host has none.
+	[[nodiscard]] int GetBackingFile() const {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+		return m_fd;
+#else
+		return -1;
+#endif
+	}
 
 	void ZeroRange(uint64_t backing_offset, uint64_t size) {
 		std::memset(m_backing_base + backing_offset, 0, size);
@@ -499,6 +512,7 @@ public:
 	[[nodiscard]] uint64_t GetGranularity() const { return m_granularity; }
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
+	[[nodiscard]] int      GetBackingFile() const { return m_backing->GetBackingFile(); }
 
 	void ZeroBacking(uint64_t backing_offset, uint64_t size) {
 		m_backing->ZeroRange(backing_offset, size);
