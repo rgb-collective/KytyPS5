@@ -386,17 +386,71 @@ struct DccPlane {
 	bool operator==(const DccPlane&) const = default;
 };
 
+// Completed color lives in whole pages so the native renderer can hand the pages themselves to
+// the GPU as the render target. An unaligned image costs an allocation, an upload and a readback
+// of the full target for every draw (33 MiB each at 3840 x 2160).
+template <class T>
+struct NeoPageAllocator {
+	using value_type = T;
+	static constexpr size_t Page = 4096;
+
+	NeoPageAllocator() noexcept = default;
+	template <class U>
+	NeoPageAllocator(const NeoPageAllocator<U>& /*other*/) noexcept {}
+
+	[[nodiscard]] T* allocate(size_t count) {
+		const size_t bytes = (count * sizeof(T) + Page - 1) / Page * Page;
+		void*        memory = std::aligned_alloc(Page, bytes == 0 ? Page : bytes);
+		if (memory == nullptr) {
+			std::abort();
+		}
+		return static_cast<T*>(memory);
+	}
+	void deallocate(T* memory, size_t /*count*/) noexcept { std::free(memory); }
+
+	template <class U>
+	bool operator==(const NeoPageAllocator<U>& /*other*/) const noexcept {
+		return true;
+	}
+};
+
+using NeoPixels = std::vector<uint8_t, NeoPageAllocator<uint8_t>>;
+
 struct CompletedFrame {
-	uint32_t             width;
-	uint32_t             height;
-	uint32_t             tiled_bytes;
-	DccPlane             dcc;
-	bool                 dirty;
-	std::vector<uint8_t> rgba;
-	uint64_t             frame_id = 0;
+	uint32_t  width;
+	uint32_t  height;
+	uint32_t  tiled_bytes;
+	DccPlane  dcc;
+	bool      dirty;
+	NeoPixels rgba;
+	uint64_t  frame_id = 0;
 };
 
 std::unordered_map<uint64_t, CompletedFrame> g_live_frames;
+
+// Images of replaced frames, kept for the next frame of the same size. Allocating a full target
+// faults in and zeroes every page (33 MiB at 3840 x 2160), which costs more than filling it.
+std::vector<NeoPixels> g_recycled_pixels;
+
+// Returns an image of `bytes` whose contents are unspecified: the caller must write all of it.
+NeoPixels TakeNeoPixels(size_t bytes) {
+	const auto found = std::ranges::find_if(
+	    g_recycled_pixels, [bytes](const NeoPixels& pixels) { return pixels.size() == bytes; });
+	if (found == g_recycled_pixels.end()) {
+		return NeoPixels(bytes);
+	}
+	NeoPixels pixels = std::move(*found);
+	g_recycled_pixels.erase(found);
+	return pixels;
+}
+
+void RecycleNeoPixels(NeoPixels&& pixels) {
+	constexpr size_t MinBytes = size_t {1} << 20u;
+	constexpr size_t MaxKept  = 2;
+	if (pixels.size() >= MinBytes && g_recycled_pixels.size() < MaxKept) {
+		g_recycled_pixels.push_back(std::move(pixels));
+	}
+}
 
 #if defined(NEO_RENDERER_HAS_GUEST_VISIBILITY)
 struct VisibilityDepthPyramid {
@@ -5337,7 +5391,17 @@ public:
 		if (prepared.kind == NativeDrawKind::FullTarget) {
 			const auto request = FullTargetRequest(draw);
 			const auto&          vertex = std::get<VertexBuffer>(prepared.inputs);
-			std::vector<uint8_t> rgba(size_t {color.width} * color.height * 4u);
+			// The draw replaces every pixel, so the target's previous image is reused as its
+			// storage instead of allocating and zeroing another full frame.
+			const size_t pixel_bytes = size_t {color.width} * color.height * 4u;
+			NeoPixels    rgba;
+			if (const auto previous = g_live_frames.find(color.base_guest_va);
+			    previous != g_live_frames.end() && previous->second.rgba.size() == pixel_bytes) {
+				rgba = std::move(previous->second.rgba);
+				g_live_frames.erase(previous);
+			} else {
+				rgba.resize(pixel_bytes);
+			}
 			result = neo_renderer_execute_guest_draw(
 			    g_live_renderer.get(), &request, prepared.gs.words.data(), prepared.gs.words.size(),
 			    prepared.ps.words.data(), prepared.ps.words.size(), vertex.bytes.data(),
@@ -5354,6 +5418,10 @@ public:
 				initial_rgba.resize(size_t {color.width} * color.height * 4u);
 			}
 			if (!initial_rgba.empty()) {
+				if (const auto replaced = g_live_frames.find(color.base_guest_va);
+				    replaced != g_live_frames.end()) {
+					RecycleNeoPixels(std::move(replaced->second.rgba));
+				}
 				g_live_frames.insert_or_assign(
 				    color.base_guest_va,
 				    CompletedFrame {color.width, color.height, prepared.tiled_bytes, prepared.dcc, true,
@@ -5517,7 +5585,7 @@ public:
 #endif
 		return complete(VideoOut::VideoOutSubmitNeoFrame(flip.handle, flip.index, flip.mode,
 		                                                flip.argument, m_flip_color, data.width,
-		                                                data.height, data.rgba, m_trace_frame_id,
+		                                                data.height, {data.rgba.begin(), data.rgba.end()}, m_trace_frame_id,
 		                                                world_candidate));
 	}
 
@@ -5730,7 +5798,7 @@ private:
 #endif
 		std::variant<VertexBuffer, NeoDrawResources::Inputs, NeoDrawResources::StencilPointInputs,
 		             NeoDrawResources::MeshColorInputs, ColorAtlasInputs> inputs;
-		std::vector<uint8_t>                                 initial_rgba;
+		NeoPixels                                            initial_rgba;
 #if defined(NEO_RENDERER_HAS_GUEST_CULL) && defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT)
 		std::optional<WorldMrtInputs> world;
 #endif
@@ -16230,7 +16298,7 @@ private:
 		const NeoGuestReadRange source_rgba {src.mip.address, source_pixels.data(), source_pixels.size()};
 		CompletedFrame target {width, height, static_cast<uint32_t>(dst.mip.bytes),
 		                       {dst.mip_metadata.address, static_cast<uint32_t>(dst.mip_metadata.bytes)},
-		                       true, std::vector<uint8_t>(pixel_bytes)};
+		                       true, NeoPixels(pixel_bytes)};
 		const auto status = neo_renderer_execute_guest_image_copy(
 		    g_live_renderer.get(), &prepared.request, prepared.program.words.data(),
 		    prepared.program.words.size(), &srt, &source_rgba,
@@ -16447,7 +16515,13 @@ private:
 		}
 #if defined(NEO_RENDERER_HAS_GUEST_STRIP)
 		if (video_strip) {
-			std::vector<uint8_t> tiled(prepared.tiled_bytes);
+			// Reused for every strip: a fresh 33 MiB vector per draw costs more in page faults
+			// and zeroing than the copy it receives.
+			static thread_local std::vector<uint8_t> scratch;
+			if (scratch.size() < prepared.tiled_bytes) {
+				scratch.resize(prepared.tiled_bytes);
+			}
+			const std::span<uint8_t> tiled(scratch.data(), prepared.tiled_bytes);
 			if (!LibKernel::Memory::TryCopyGuestMemory(color.base_guest_va, tiled.data(),
 			                                            tiled.size()) ||
 			    !LibKernel::Memory::TryCopyGuestMemory(address, metadata.data(), metadata.size()) ||
@@ -16456,7 +16530,8 @@ private:
 			}
 			// The strip blends and can preserve earlier pixels. Pull them from checked guest
 			// backing instead of assuming the last private frame still matches CPU writes.
-			prepared.initial_rgba.resize(size_t {color.width} * color.height * 4u);
+			// Detiling writes every logical pixel, so a recycled image needs no clearing.
+			prepared.initial_rgba = TakeNeoPixels(size_t {color.width} * color.height * 4u);
 			NeoError error {};
 			if (neo_renderer_detile_guest_rgba8(
 			        color.width, color.height, 0, tiled.data(), tiled.size(),
@@ -18966,7 +19041,7 @@ private:
 		const auto bytes = first.ByteSize();
 		const bool multiple = prepared.kind == NativeDrawKind::FullscreenMaterialMrt2;
 		CompletedFrame result {first.side, first.side, bytes, first.dcc, true,
-		                       std::vector<uint8_t>(bytes * (multiple ? 2u : 1u))};
+		                       NeoPixels(bytes * (multiple ? 2u : 1u))};
 		auto execute = neo_renderer_execute_guest_material;
 #if defined(NEO_RENDERER_HAS_GUEST_MATERIAL_MRT2)
 		if (multiple) {
@@ -18985,7 +19060,7 @@ private:
 		}
 		if (multiple) {
 			const auto& second = material.targets[1];
-			std::vector<uint8_t> pixels(result.rgba.begin() + bytes, result.rgba.end());
+			NeoPixels pixels(result.rgba.begin() + bytes, result.rgba.end());
 			g_live_frames.insert_or_assign(second.address,
 			                              CompletedFrame {second.side, second.side, bytes, second.dcc,
 			                                              true, std::move(pixels)});
@@ -19051,7 +19126,7 @@ private:
 		const NeoGuestReadRange source {mip.data.address, rgba.data(), rgba.size()};
 		const auto bytes = blur.target.ByteSize();
 		CompletedFrame result {blur.target.side, blur.target.side, bytes, blur.target.dcc,
-		                       true, std::vector<uint8_t>(bytes)};
+		                       true, NeoPixels(bytes)};
 		NeoError error {};
 		const auto status = neo_renderer_execute_guest_blur(
 		    g_live_renderer.get(), &blur.request, prepared.gs.words.data(), prepared.gs.words.size(),
@@ -20164,9 +20239,34 @@ private:
 #endif
 	}
 
+	// Bytes at the start of a tiled RGBA8 target that hold nothing but logical pixels. A 64 KiB
+	// render-target block spans 128 x 128 four-byte pixels and blocks are stored row by row, so
+	// when the width fills whole blocks, every band of blocks above the last partial one is
+	// completely rewritten by tiling and its old guest contents need not be read first.
+	static size_t TiledColorPrefix(const CompletedFrame& frame) {
+		constexpr uint64_t BlockSide  = 128;
+		constexpr uint64_t BlockBytes = 65536;
+		const uint64_t     columns    = (frame.width + BlockSide - 1) / BlockSide;
+		const uint64_t     bands      = (frame.height + BlockSide - 1) / BlockSide;
+		if (frame.width % BlockSide != 0 || columns * bands * BlockBytes != frame.tiled_bytes) {
+			return 0;
+		}
+		return static_cast<size_t>(frame.height / BlockSide * columns * BlockBytes);
+	}
+
 	bool WriteColor(uint64_t address, CompletedFrame& frame) {
-		std::vector<uint8_t> tiled(frame.tiled_bytes);
-		if (!LibKernel::Memory::TryCopyGuestMemory(address, tiled.data(), tiled.size())) {
+		// One scratch image serves every writeback: a fresh 33 MiB vector per call costs more in
+		// page faults and zeroing than the tiling itself.
+		static thread_local std::vector<uint8_t> scratch;
+		if (scratch.size() < frame.tiled_bytes) {
+			scratch.resize(frame.tiled_bytes);
+		}
+		const std::span<uint8_t> tiled(scratch.data(), frame.tiled_bytes);
+		// Only the padding keeps its guest contents, so only the part that has padding is read.
+		const size_t prefix = TiledColorPrefix(frame);
+		if (prefix != tiled.size() &&
+		    !LibKernel::Memory::TryCopyGuestMemory(address + prefix, tiled.data() + prefix,
+		                                           tiled.size() - prefix)) {
 			m_error = "native GL2 writeback could not read guest target padding";
 			return false;
 		}
