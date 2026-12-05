@@ -403,6 +403,15 @@ public:
 	[[nodiscard]] uint32_t Or(uint32_t offset, uint32_t fallback = 0) const { return Get(offset).value_or(fallback); }
 	[[nodiscard]] size_t   Size() const { return m_values.size(); }
 	void Clear() { std::ranges::fill(m_present, uint8_t {0}); }
+	// The registers that hold a value, as two lists of the same length.
+	void Present(std::vector<uint32_t>& offsets, std::vector<uint32_t>& values) const {
+		for (size_t offset = 0; offset < m_values.size(); ++offset) {
+			if (m_present[offset] != 0) {
+				offsets.push_back(static_cast<uint32_t>(offset));
+				values.push_back(m_values[offset]);
+			}
+		}
+	}
 
 private:
 	std::vector<uint32_t> m_values;
@@ -424,6 +433,8 @@ struct QueueState {
 	Shadow                      uconfig {Pm4::UC_NUM};
 	uint64_t                    compute_base = 0;
 	std::array<BoundProgram, 6> bound {};
+	// Context registers the guest set aside with a context state push.
+	std::vector<Shadow> saved_context;
 };
 
 QueueState                                             g_graphics;
@@ -1261,6 +1272,43 @@ private:
 		return true;
 	}
 
+	// The guest's context state operations: 0 clears the context registers, 1 sets them aside,
+	// 2 puts the set-aside ones back, 3 sets them aside and clears. A pass that needs unusual
+	// state (a depth expand, say) brackets itself with these instead of writing the registers back.
+	void ContextState(uint32_t operation) {
+		auto& state = *m_state;
+		if (operation > 3u) {
+			ReportOnce(fmt::format("context state operation {} is unknown and is skipped", operation));
+			return;
+		}
+		if (operation == 1u || operation == 3u) {
+			state.saved_context.push_back(state.context);
+		}
+		if (operation == 1u) {
+			return;
+		}
+		if (operation == 2u) {
+			if (state.saved_context.empty()) {
+				ReportOnce("a context state pop without a push is skipped");
+				return;
+			}
+			state.context = std::move(state.saved_context.back());
+			state.saved_context.pop_back();
+		} else {
+			state.context.Clear();
+		}
+		if (!Driving()) {
+			return;
+		}
+		std::vector<uint32_t> offsets;
+		std::vector<uint32_t> values;
+		state.context.Present(offsets, values);
+		std::array<char, 512> error {};
+		Check(neo_direct_reset_context(g.direct, offsets.data(), values.data(), offsets.size(), error.data(),
+		                               error.size()),
+		      error, "context state");
+	}
+
 	void Registers(uint32_t bank, uint32_t start, std::span<const uint32_t> values) {
 		auto& state = *m_state;
 		if (bank == BankContext) {
@@ -1529,6 +1577,7 @@ private:
 			case Pm4::USERDATA_TAG_RESET_QUEUE:
 				// The companion packets that follow restore the instance count, index state and bases.
 				m_state->context.Clear();
+				m_state->saved_context.clear();
 				m_state->shader.Clear();
 				m_state->uconfig.Clear();
 				m_state->compute_base = 0;
@@ -1574,6 +1623,10 @@ private:
 		}
 		switch (opcode) {
 			case Pm4::IT_NOP:
+				if (KYTY_PM4_R(header) == Pm4::R_CONTEXT_STATE && !body.empty()) {
+					ContextState(body[0]);
+				}
+				break;
 			case Pm4::IT_CONTEXT_CONTROL:
 			case Pm4::IT_CLEAR_STATE: break;
 			case Pm4::IT_SET_CONTEXT_REG:
