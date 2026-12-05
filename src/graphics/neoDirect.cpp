@@ -1028,7 +1028,12 @@ bool DoFlip(const NeoQueue::Flip& flip) {
 	uint64_t             nonzero = 0;
 	std::string          source  = "dry run";
 	if (Driving()) {
-		if (!g.dump_dir.empty() && g.dump_targets) {
+		// KYTY_NEO_DIRECT_DUMP_EVERY=<n> keeps the targets of every n-th frame only.
+		static const uint64_t every = [] {
+			const char* text = std::getenv("KYTY_NEO_DIRECT_DUMP_EVERY");
+			return std::max<uint64_t>(text != nullptr ? std::strtoull(text, nullptr, 0) : 1, 1);
+		}();
+		if (!g.dump_dir.empty() && g.dump_targets && g.frames % every == 0) {
 			DumpTargets();
 		}
 		const auto target = g.targets.find(info->address);
