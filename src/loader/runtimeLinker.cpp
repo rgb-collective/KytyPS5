@@ -872,6 +872,14 @@ static bool RelocateRecord(uint32_t index, Elf64_Rela* r, Program* program, bool
 	}
 
 	const bool patched = PatchGuestMemory64(ri.vaddr, value);
+	// KYTY_RELOC_TRACE names what every import slot was bound to, to tell which function a guest
+	// call through a given slot reaches.
+	static const bool trace = std::getenv("KYTY_RELOC_TRACE") != nullptr;
+	if (trace) {
+		std::fprintf(stderr, "reloc %s [%u] %016" PRIx64 " <- %016" PRIx64 " %s%s\n",
+		             jmprela_table ? "PLT" : "non-PLT", index, ri.vaddr, value, ri.name.c_str(),
+		             stubbed ? " (stub)" : "");
+	}
 	if (patched && stubbed) {
 		LOGF("Relocate: unresolved %s import patched to stub [%u] [%016" PRIx64 "] <- %016" PRIx64
 		     ", %s, %s, %s, %s\n",
