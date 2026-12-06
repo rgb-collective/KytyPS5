@@ -27,6 +27,9 @@
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -2126,6 +2129,19 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	// Primary output reports 4K unless param.json Video-out Info enables resolution detection.
 	status->resolution =
 	    ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
+	// KYTY_OUTPUT_RESOLUTION=1080p reports a 1080p display whatever the window is, for titles that
+	// pick their render sizes from it.
+	static const bool report_1080p = [] {
+		const char* text = std::getenv("KYTY_OUTPUT_RESOLUTION");
+		return text != nullptr && std::string_view(text) == "1080p";
+	}();
+	if (report_1080p) {
+		status->resolution = 1u;
+		static std::atomic_bool said {false};
+		if (!said.exchange(true)) {
+			std::fprintf(stderr, "VideoOut: reporting a 1080p display to the title\n");
+		}
+	}
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
 	status->refreshRate =
 	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || Config::GetVblankFrequency() >= 119
