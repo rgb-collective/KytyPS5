@@ -28,6 +28,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <fmt/format.h>
 #include <map>
 #include <memory>
@@ -270,6 +273,8 @@ bool Tracing() {
 }
 
 void DumpTargets(const std::string& stage = {});
+bool ReadSurface(uint64_t address, uint32_t width, uint32_t height, uint32_t sw_mode, uint64_t meta,
+                 uint32_t meta_bits, std::vector<uint32_t>& raw);
 
 void Trace(const std::string& line) {
 	// KYTY_NEO_DIRECT_WATCH=<n>[:<address>,...]: in traced frames, dumps the targets (or only the
@@ -298,10 +303,99 @@ void Trace(const std::string& line) {
 		std::fprintf(g.trace_file, "%s\n", line.c_str());
 		std::fflush(g.trace_file);
 	}
-	if (watch.first != 0 && lines++ % watch.first == 0 && Driving()) {
-		g.watch_only = watch.second;
+	// KYTY_NEO_DIRECT_TRACE_TABLES=1: what each launch's user data points at, to find the images and
+	// buffers it uses. Every word followed by the guest's high address word is taken as a pointer.
+	static const bool tables = std::getenv("KYTY_NEO_DIRECT_TRACE_TABLES") != nullptr;
+	// KYTY_NEO_DIRECT_WATCH_IMAGES=1: the 32-bit images a named launch's tables describe are written
+	// raw around it as well, since compute outputs are not render targets.
+	static const bool                                  probe = std::getenv("KYTY_NEO_DIRECT_WATCH_IMAGES") != nullptr;
+	static std::vector<std::array<uint32_t, 8>>        images;
+	std::vector<std::array<uint32_t, 8>>               found;
+	if ((tables || probe) && g.trace_file != nullptr) {
+		std::vector<uint64_t> words;
+		std::istringstream    in(line);
+		for (std::string token; in >> token;) {
+			char*      end  = nullptr;
+			const auto word = std::strtoull(token.c_str(), &end, 16);
+			words.push_back(*end == 0 && token.find("0x") == std::string::npos ? word : 0);
+		}
+		for (size_t i = 0; i + 1 < words.size(); ++i) {
+			if (words[i + 1] != 0x10 || words[i] < 0x10000) {
+				continue;
+			}
+			std::array<uint32_t, 128> memory {};
+			iovec                     local {memory.data(), sizeof(memory)};
+			iovec remote {reinterpret_cast<void*>((words[i + 1] << 32u) | words[i]), sizeof(memory)};
+			if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != static_cast<ssize_t>(sizeof(memory))) {
+				continue;
+			}
+			for (size_t w = 0; w + 8 <= memory.size(); ++w) {
+				const auto format = (memory[w + 1] >> 20u) & 0x1ffu;
+				if ((memory[w + 3] >> 28u) == 9 && (memory[w + 1] >> 30u) == 3 && memory[w + 4] == 0 &&
+				    (format == 0x14 || format == 0x84 || format == 0x16 || format == 0x1d)) {
+					std::array<uint32_t, 8> image {};
+					std::copy_n(memory.begin() + w, 8, image.begin());
+					if (std::ranges::find(found, image) == found.end()) {
+						found.push_back(image);
+					}
+				}
+			}
+			if (!tables) {
+				continue;
+			}
+			std::string dump = fmt::format("  at {}:", remote.iov_base);
+			for (const auto word: memory) {
+				dump += fmt::format(" {:x}", word);
+			}
+			std::fprintf(g.trace_file, "%s\n", dump.c_str());
+		}
+	}
+	// With n = 0 the named targets are dumped before each launch that renders to one of them and
+	// before the launch after it, which is what that launch left behind.
+	static bool after = false;
+	bool        due   = watch.first != 0 && lines % watch.first == 0;
+	if (watch.first == 0 && !watch.second.empty()) {
+		const bool named = std::ranges::any_of(
+		    watch.second, [&](uint64_t address) {
+			    // A target by its address, or a compute program by its hash.
+			    return line.find(fmt::format(":{:#x}", address)) != std::string::npos ||
+			           line.starts_with(fmt::format("dispatch {:016x}", address));
+		    });
+		due   = named || after;
+		after = named;
+		if (named && probe) {
+			for (const auto& image: found) {
+				if (std::ranges::find(images, image) == images.end()) {
+					images.push_back(image);
+				}
+			}
+		}
+	}
+	lines++;
+	if (due && Driving()) {
+		// KYTY_NEO_DIRECT_WATCH_ALL=1: every target at those points, to see the launch's inputs too.
+		static const bool all = std::getenv("KYTY_NEO_DIRECT_WATCH_ALL") != nullptr;
+		g.watch_only          = all ? std::vector<uint64_t> {} : watch.second;
 		DumpTargets(fmt::format("-s{:05}", lines - 1));
 		g.watch_only.clear();
+		for (const auto& image: images) {
+			const auto address = (uint64_t {image[0]} << 8u) | (uint64_t {image[1] & 0xffu} << 40u);
+			const auto width   = ((image[1] >> 30u) | ((image[2] & 0xfffu) << 2u)) + 1u;
+			const auto height  = ((image[2] >> 14u) & 0x3fffu) + 1u;
+			const auto meta    = (uint64_t {image[7]} << 16u) | (uint64_t {image[6] >> 24u} << 8u);
+			std::vector<uint32_t> raw;
+			if (!ReadSurface(address, width, height, (image[3] >> 20u) & 0x1fu, meta, image[6], raw)) {
+				Log("{}", g.error);
+				g.error.clear();
+				continue;
+			}
+			const auto path = fmt::format("{}/image-{:05}-s{:05}-{:x}-{}x{}-f{:x}.u32", g.dump_dir, g.frames, lines - 1,
+			                              address, width, height, (image[1] >> 20u) & 0x1ffu);
+			if (auto* file = std::fopen(path.c_str(), "wb"); file != nullptr) {
+				std::fwrite(raw.data(), 4, raw.size(), file);
+				std::fclose(file);
+			}
+		}
 	}
 }
 
@@ -1125,7 +1219,8 @@ void DumpTargets(const std::string& stage) {
 		const auto width  = ((target.attrib2 >> 14u) & 0x3fffu) + 1u;
 		const auto height = (target.attrib2 & 0x3fffu) + 1u;
 		const auto mode   = (target.attrib3 >> 14u) & 0x1fu;
-		if (!Is32BitFormat(format) || width < 64 || height < 64 || written >= 24) {
+		const bool wide = format == 0x0c;
+		if ((!Is32BitFormat(format) && !wide) || width < 64 || height < 64 || written >= 40) {
 			if (Verbose()) {
 				Log("target {:#x}: {}x{} format {:#x} mode {:#x} info {:#x} (not dumped)", address, width, height,
 				    format, mode, target.info);
@@ -1139,7 +1234,26 @@ void DumpTargets(const std::string& stage) {
 			return;
 		}
 		std::vector<uint8_t> rgba;
-		ConvertRows(raw, format, (target.info >> 11u) & 3u, rgba);
+		if (wide) {
+			// Four 16-bit floats: read a channel at a time as 32-bit floats and tone mapped for viewing.
+			rgba.assign(raw.size() * 4u, 0xffu);
+			for (uint32_t channel = 0; channel < 3; ++channel) {
+				if (!ReadSurface(address, width, height, mode | (0x47u << 8u) | ((4u + channel) << 20u), target.Meta(),
+				                 target.MetaBits(), raw)) {
+					Log("{}", g.error);
+					g.error.clear();
+					return;
+				}
+				for (size_t i = 0; i < raw.size(); ++i) {
+					float value = 0;
+					std::memcpy(&value, &raw[i], sizeof(value));
+					value                  = value > 0 ? value / (1.0f + value) : 0.0f;
+					rgba[i * 4u + channel] = static_cast<uint8_t>(std::sqrt(value) * 255.0f);
+				}
+			}
+		} else {
+			ConvertRows(raw, format, (target.info >> 11u) & 3u, rgba);
+		}
 		const auto nonzero = std::ranges::count_if(raw, [](uint32_t value) { return value != 0; });
 		const auto path    = fmt::format("{}/target-{:05}{}-{:x}-{}x{}-f{:x}-m{:x}.ppm", g.dump_dir, g.frames, stage,
 		                                 address, width, height, format, mode);
@@ -1255,7 +1369,12 @@ bool DoFlip(const NeoQueue::Flip& flip) {
 		}
 		if (!g.dump_dir.empty()) {
 			WritePpm(fmt::format("{}/flip-latest.ppm", g.dump_dir), rgba.data(), info->width, info->height, 2);
-			if (g.frames % 20u == 1u) {
+			// KYTY_NEO_DIRECT_FLIP_EVERY=<n>: how often a flip is kept, every 20th unless given.
+			static const uint64_t every = [] {
+				const char* text = std::getenv("KYTY_NEO_DIRECT_FLIP_EVERY");
+				return std::max<uint64_t>(1, text != nullptr ? std::strtoull(text, nullptr, 0) : 20);
+			}();
+			if (g.frames % every == 1u % every) {
 				WritePpm(fmt::format("{}/flip-{:05}.ppm", g.dump_dir, g.frames), rgba.data(), info->width,
 				         info->height, 4);
 			}
