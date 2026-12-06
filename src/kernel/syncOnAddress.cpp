@@ -1,6 +1,7 @@
 #include "kernel/syncOnAddress.h"
 
 #include "common/threads.h"
+#include "kernel/pthread.h"
 #include "libs/errno.h"
 
 #include <algorithm>
@@ -248,7 +249,11 @@ int WaitImpl(volatile T* address, T expected, const WaitDeadline& deadline) {
 	}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
-	return WaitLinux(address, expected, deadline);
+	const int result = WaitLinux(address, expected, deadline);
+	if (result == KERNEL_ERROR_ETIMEDOUT) {
+		KernelNoteTimeout("address", "", 0);
+	}
+	return result;
 #else
 	return WaitPortable(address, expected, deadline);
 #endif

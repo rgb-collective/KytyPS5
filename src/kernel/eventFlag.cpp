@@ -3,6 +3,7 @@
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
@@ -154,6 +155,9 @@ int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result,
 		std::erase(m_queue, &waiter);
 		waiter.result = m_bits;
 		waiter.error  = KERNEL_ERROR_ETIMEDOUT;
+		char name[40];
+		std::snprintf(name, sizeof(name), "%p bits %llx", static_cast<void*>(this), static_cast<unsigned long long>(bits));
+		KernelNoteTimeout("event flag", name, (Common::SteadyNs() - start) / 1000);
 	}
 	if (timeout != nullptr) {
 		const uint64_t elapsed = (Common::SteadyNs() - start) / 1000;

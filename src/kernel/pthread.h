@@ -202,6 +202,8 @@ int KYTY_SYSV_ABI      KernelConvertUtcToLocaltime(int64_t utc_time, int64_t* lo
 uint64_t KYTY_SYSV_ABI KernelGetTscFrequency();
 // Guest TSC = host TSC * multiplier >> 32.
 uint64_t               KernelGuestTscMultiplier();
+// With KYTY_SYNC_TIMEOUTS set, reports a guest wait that ran out of time on stderr.
+void                   KernelNoteTimeout(const char* kind, const char* name, uint64_t micros);
 uint64_t KYTY_SYSV_ABI KernelReadTsc();
 uint64_t KYTY_SYSV_ABI KernelGetProcessTime();
 uint64_t KYTY_SYSV_ABI KernelGetProcessTimeCounter();

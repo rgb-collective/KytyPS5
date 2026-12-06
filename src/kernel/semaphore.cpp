@@ -5,6 +5,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
@@ -273,14 +274,18 @@ int KYTY_SYSV_ABI KernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	auto result = sem->Wait(need, time);
+	const KernelUseconds asked = time != nullptr ? *time : 0;
+	auto                 result = sem->Wait(need, time);
 
 	int ret = OK;
 
 	switch (result) {
 		case KernelSemaPrivate::Result::Ok: ret = OK; break;
 		case KernelSemaPrivate::Result::InvalCount: ret = KERNEL_ERROR_EINVAL; break;
-		case KernelSemaPrivate::Result::TimedOut: ret = KERNEL_ERROR_ETIMEDOUT; break;
+		case KernelSemaPrivate::Result::TimedOut:
+			ret = KERNEL_ERROR_ETIMEDOUT;
+			KernelNoteTimeout("semaphore", sem->GetName().c_str(), asked);
+			break;
 		case KernelSemaPrivate::Result::Canceled: ret = KERNEL_ERROR_ECANCELED; break;
 		case KernelSemaPrivate::Result::Deleted: ret = KERNEL_ERROR_EACCES; break;
 	}
@@ -391,6 +396,7 @@ public:
 		while (m_count <= 0) {
 			if (timed_wait && elapsed >= *micros) {
 				SyncGuest();
+				LibKernel::KernelNoteTimeout("posix semaphore", "", *micros);
 				return POSIX_ETIMEDOUT;
 			}
 

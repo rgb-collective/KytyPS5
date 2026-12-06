@@ -172,8 +172,14 @@ static uint64_t KernelHostTscFrequency() {
 static constexpr uint64_t GUEST_TSC_FREQUENCY = 1600000000;
 
 uint64_t KernelGuestTscMultiplier() {
-	static const uint64_t multiplier =
-	    ((GUEST_TSC_FREQUENCY << 32u) + KernelHostTscFrequency() / 2) / KernelHostTscFrequency();
+	// KYTY_GUEST_TSC_SLOW=<n> runs the guest counter n times slower still, so that a renderer far
+	// below the game's frame rate shows what each frame would look like at speed: the game then
+	// advances a fraction of a second per frame instead of whole seconds.
+	static const uint64_t multiplier = [] {
+		const char*    text = std::getenv("KYTY_GUEST_TSC_SLOW");
+		const uint64_t slow = std::max<uint64_t>(text != nullptr ? std::strtoull(text, nullptr, 0) : 1, 1);
+		return ((GUEST_TSC_FREQUENCY << 32u) + KernelHostTscFrequency() / 2) / KernelHostTscFrequency() / slow;
+	}();
 	return multiplier;
 }
 
@@ -630,6 +636,19 @@ thread_local Pthread        g_pthread_self           = nullptr;
 static Pthread              g_pthread_main           = nullptr;
 PThreadContext*             g_pthread_context        = nullptr;
 thread_local uintptr_t      g_guest_entry_return_rsp = 0;
+
+void KernelNoteTimeout(const char* kind, const char* name, uint64_t micros) {
+	static const bool enabled = std::getenv("KYTY_SYNC_TIMEOUTS") != nullptr;
+	if (!enabled) {
+		return;
+	}
+	static const auto start = std::chrono::steady_clock::now();
+	const auto        now   = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+	std::fprintf(stderr, "sync timeout [%.3f s] %s '%s' after %llu us on %s\n", now, kind, name != nullptr ? name : "",
+	             static_cast<unsigned long long>(micros),
+	             g_pthread_self != nullptr ? g_pthread_self->name.c_str() : "a host thread");
+}
+
 static std::atomic<int32_t> g_pthread_thread_id      = 0;
 
 static Common::Mutex g_guest_stack_mutex;
@@ -2889,6 +2908,9 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 		}
 
 		result = (ready() ? OK : ETIMEDOUT);
+	}
+	if (result == ETIMEDOUT) {
+		KernelNoteTimeout("condition", (*cond)->name.c_str(), usec);
 	}
 	CondRemoveWaiter(cond_value, thread);
 	cond_lock.unlock();

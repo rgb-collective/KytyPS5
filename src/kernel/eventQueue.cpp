@@ -7,6 +7,7 @@
 #include "common/threads.h"
 #include "common/timer.h"
 #include "kernel/descriptors.h"
+#include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
@@ -421,6 +422,7 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	}
 	if (*out == 0) {
 		LOGF("\tEqueue wait timedout: %s\n", owner->GetName().c_str());
+		KernelNoteTimeout("equeue", owner->GetName().c_str(), timo != nullptr ? *timo : 0);
 		return KERNEL_ERROR_ETIMEDOUT;
 	}
 
