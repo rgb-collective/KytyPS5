@@ -7,6 +7,7 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -44,6 +45,11 @@ struct Frame {
 // Changes with every build, so records never meet code that encodes them differently. Zero when
 // the executable cannot be found.
 uint64_t BuildStamp() {
+	// KYTY_SHADER_STORE_STAMP=<n> pins the stamp, so the store survives rebuilds that do not change
+	// how shaders are translated or records are encoded. Delete the store after one that does.
+	if (const char* pinned = std::getenv("KYTY_SHADER_STORE_STAMP"); pinned != nullptr && pinned[0] != 0) {
+		return std::strtoull(pinned, nullptr, 0);
+	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	std::array<wchar_t, 32768> name {};
 	GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
@@ -81,7 +87,11 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
+	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task, guest_hash, guest_words,
+	       spirv_words] = stage;
+	(void)guest_hash;
+	(void)guest_words;
+	(void)spirv_words;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }
 

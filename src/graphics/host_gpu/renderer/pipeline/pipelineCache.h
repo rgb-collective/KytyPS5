@@ -124,6 +124,10 @@ struct ShaderModule {
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
+	// For KYTY_PIPELINE_LOG; zero for a module loaded from the store.
+	uint64_t                                     guest_hash  = 0;
+	uint32_t                                     guest_words = 0;
+	uint32_t                                     spirv_words = 0;
 };
 
 // A draw's depth target and its first color_count color targets.

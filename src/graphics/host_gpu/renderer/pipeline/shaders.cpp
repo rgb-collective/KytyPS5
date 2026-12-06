@@ -16,6 +16,7 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <bit>

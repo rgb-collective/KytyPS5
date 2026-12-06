@@ -22,6 +22,7 @@
 #include "kernel/memory.h"
 #include "loader/systemContent.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -261,6 +262,9 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	    .specialization = program.specialization,
 	    .function_code  = {function_code.begin(), function_code.end()},
 	});
+	module.guest_hash  = key.hash;
+	module.guest_words = static_cast<uint32_t>(function_code.size());
+	module.spirv_words = static_cast<uint32_t>(result.spirv.size());
 	m_compiled[static_cast<size_t>(key.stage)]++;
 	// Guest geometry shaders are compiled through the host mesh stage.
 	std::printf("Shaders: VS %u | PS %u | CS %u | GS %u | LS %u | HS %u | TES %u\n",
@@ -1009,7 +1013,13 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
+		const auto start = std::chrono::steady_clock::now();
 		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		static const bool log = std::getenv("KYTY_PIPELINE_LOG") != nullptr;
+		if (log) {
+			std::fprintf(stderr, "pipeline graphics %.1f ms\n",
+			             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+		}
 	}
 	StorePipeline(key);
 	CheckpointDriverCache();
@@ -1036,7 +1046,16 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
+		const auto start = std::chrono::steady_clock::now();
 		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+		// KYTY_PIPELINE_LOG=1: what each compute pipeline cost the driver, with the size of its code.
+		static const bool log = std::getenv("KYTY_PIPELINE_LOG") != nullptr;
+		if (log) {
+			std::fprintf(stderr, "pipeline compute %016llx module %016llx guest %u words, spirv %u words, %.1f ms\n",
+			             static_cast<unsigned long long>(module.guest_hash), static_cast<unsigned long long>(module.id),
+			             module.guest_words, module.spirv_words,
+			             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+		}
 	}
 	CheckpointDriverCache();
 
