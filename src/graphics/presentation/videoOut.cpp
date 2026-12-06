@@ -2129,17 +2129,32 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	// Primary output reports 4K unless param.json Video-out Info enables resolution detection.
 	status->resolution =
 	    ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
-	// KYTY_OUTPUT_RESOLUTION=1080p reports a 1080p display whatever the window is, for titles that
-	// pick their render sizes from it.
-	static const bool report_1080p = [] {
-		const char* text = std::getenv("KYTY_OUTPUT_RESOLUTION");
-		return text != nullptr && std::string_view(text) == "1080p";
+	// KYTY_OUTPUT_RESOLUTION names the display reported to the title, whatever the window is, for
+	// titles that pick their render sizes from it. A bare number is passed through as the code.
+	static const uint32_t forced = [] {
+		const char*            value = std::getenv("KYTY_OUTPUT_RESOLUTION");
+		const std::string_view text  = value != nullptr ? value : "";
+		if (text == "1080p") {
+			return 1u;
+		}
+		if (text == "4k" || text == "2160p") {
+			return 2u;
+		}
+		char*      end  = nullptr;
+		const auto code = text.empty() ? 0ul : std::strtoul(value, &end, 0);
+		if (end != nullptr && *end == '\0' && code != 0) {
+			return static_cast<uint32_t>(code);
+		}
+		if (!text.empty()) {
+			std::fprintf(stderr, "VideoOut: KYTY_OUTPUT_RESOLUTION=%s is not a display the title can be told\n", value);
+		}
+		return 0u;
 	}();
-	if (report_1080p) {
-		status->resolution = 1u;
+	if (forced != 0) {
+		status->resolution = forced;
 		static std::atomic_bool said {false};
 		if (!said.exchange(true)) {
-			std::fprintf(stderr, "VideoOut: reporting a 1080p display to the title\n");
+			std::fprintf(stderr, "VideoOut: reporting display resolution code %u to the title\n", forced);
 		}
 	}
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
