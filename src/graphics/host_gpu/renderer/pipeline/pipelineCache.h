@@ -25,6 +25,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -128,6 +129,8 @@ struct ShaderModule {
 	uint64_t                                     guest_hash  = 0;
 	uint32_t                                     guest_words = 0;
 	uint32_t                                     spirv_words = 0;
+	// Not stored: whether the source store holds what rebuilds this module.
+	mutable bool has_source = false;
 };
 
 // A draw's depth target and its first color_count color targets.
@@ -265,6 +268,13 @@ private:
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
+	// Holds what each module was translated from, and survives rebuilds of the emulator.
+	ShaderStoreWriter m_sources;
+	// Pipeline keys and tessellation layouts the source store already holds, by content hash.
+	std::unordered_set<uint64_t> m_source_records;
+	std::unordered_set<uint64_t> m_source_ids;
+	// Set while records go to the source store only.
+	bool                         m_loading_sources = false;
 
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
@@ -272,7 +282,8 @@ private:
 	ShaderModule& CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
-	                            ShaderRecompiler::IR::PushData::Window push_data);
+	                            ShaderRecompiler::IR::PushData::Window push_data,
+	                            std::span<const uint32_t>              code);
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
@@ -285,11 +296,47 @@ private:
 	                 const std::vector<uint32_t>& spirv);
 	void StorePipeline(const GraphicsPipelineKey& key);
 	void StoreLayout(uint64_t key, const ShaderTessellationInputInfo& layout);
+	void StoreShared(std::vector<uint8_t>&& record);
 	// Every module by id, with id 0 naming an absent stage.
 	[[nodiscard]] ModuleMap MapModules() const;
 	// False when a stage id of the key is not in `modules`.
 	bool CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                            const ModuleMap& modules);
+
+	// What a module was translated from. The shader store is void after any rebuild of the
+	// emulator; the source store only changes format by hand, and from it the shader store is
+	// rebuilt on every core at startup.
+	struct ModuleSource {
+		uint64_t                                     id = 0;
+		ProgramKey                                   key;
+		ShaderType                                   stage          = ShaderType::Unknown;
+		uint32_t                                     wave_size      = 64;
+		uint32_t                                     user_data_base = 0;
+		std::vector<uint32_t>                        code;
+		std::vector<uint32_t>                        user_data;
+		std::vector<uint32_t>                        back_code;
+		std::vector<uint8_t>                         input_info; // The stage's input info struct.
+		ShaderRecompiler::IR::PushData::Window       push_data;
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+	};
+	struct BuiltModule {
+		std::vector<uint32_t> spirv;
+		std::vector<uint8_t>  plan;
+		ShaderModule          module;
+		bool                  built = false;
+	};
+	void StoreSource(const ProgramKey& key, const ShaderModule& module,
+	                 const ShaderRecompiler::CompileOptions& options, std::span<const uint32_t> code,
+	                 ShaderRecompiler::IR::PushData::Window push_data);
+	// Reads the source store; returns its module sources when the shader store needs rebuilding.
+	std::vector<ModuleSource> OpenSources(const std::filesystem::path& path, bool rebuild);
+	void                      Rebuild(std::vector<ModuleSource>& sources);
+	// Translates and compiles one stored module source. Runs on any thread.
+	[[nodiscard]] BuiltModule BuildFromSource(const ModuleSource& source) const;
+	[[nodiscard]] static uint64_t
+	ModuleId(const ProgramKey& key, uint32_t push_data_start,
+	         const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	         std::span<const uint32_t>                           function_code);
 };
 
 // The shader store of the running title; empty unless --shader-cache is on in a Release build

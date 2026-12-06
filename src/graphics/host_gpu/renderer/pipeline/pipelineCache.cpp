@@ -231,10 +231,79 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 	return nullptr;
 }
 
+// The same inputs give the same module id across runs.
+uint64_t PipelineCache::ModuleId(const ProgramKey& key, uint32_t push_data_start,
+                                 const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                 std::span<const uint32_t> function_code) {
+	ShaderRecompiler::IR::Writer inputs;
+	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
+	                            push_data_start, specialization);
+	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
+	return XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+}
+
+PipelineCache::BuiltModule PipelineCache::BuildFromSource(const ModuleSource& source) const {
+	BuiltModule                      built;
+	ShaderRecompiler::CompileOptions options {.stage = source.stage, .wave_size = source.wave_size};
+	options.user_data_base  = source.user_data_base;
+	options.shader_hash     = source.key.hash;
+	options.dump_ir         = false;
+	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
+	options.user_data       = source.user_data;
+	options.back_code       = source.back_code;
+	// The input info travels as its bytes; its stage pointers were cleared when it was stored.
+	ShaderComputeInputInfo compute {};
+	ShaderPixelInputInfo   pixel {};
+	ShaderVertexInputInfo  vertex {};
+	const auto restore = [&](auto& info) {
+		if (source.input_info.size() != sizeof(info)) return false;
+		std::memcpy(static_cast<void*>(&info), source.input_info.data(), sizeof(info));
+		return true;
+	};
+	if (source.stage == ShaderType::Compute) {
+		if (!restore(compute)) return built;
+		options.input_info.compute = &compute;
+	} else if (source.stage == ShaderType::Pixel) {
+		if (!restore(pixel)) return built;
+		options.input_info.pixel = &pixel;
+	} else {
+		if (!restore(vertex)) return built;
+		options.input_info.vertex = &vertex;
+	}
+	const auto profile = SpirvProfile(m_graphics);
+	options.profile    = &profile;
+	auto translated =
+	    ShaderRecompiler::TranslateProgram(std::span<const uint32_t>(source.code), options);
+	built.plan = ShaderRecompiler::IR::SaveResourcePlan(
+	    ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
+	                                               source.specialization, source.push_data);
+	ValidateShaderSpirv(ShaderRecompiler::StageName(source.stage), source.key.hash, result.spirv,
+	                    profile.maintenance8);
+	auto& module          = built.module;
+	module.info           = std::move(result.program).TakeCompiledInfo();
+	module.specialization = source.specialization;
+	module.id = ModuleId(source.key, module.info.bindings.push_data_start_dword,
+	                     source.specialization, {});
+	module.guest_hash  = source.key.hash;
+	module.spirv_words = static_cast<uint32_t>(result.spirv.size());
+	if (source.stage == ShaderType::Pixel &&
+	    pixel.parameter_mode == ShaderPixelParameterMode::Rectangle) {
+		module.rect_parameters = RectListParameters(pixel, module.info);
+	} else if (source.stage == ShaderType::Mesh) {
+		module.mesh_task = vertex.indirect_draw;
+	}
+	module.has_source = true;
+	built.spirv       = std::move(result.spirv);
+	built.built       = true;
+	return built;
+}
+
 ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& key,
                                            ShaderRecompiler::CompileOptions       options,
                                            ShaderRecompiler::TranslateResult      translated,
-                                           ShaderRecompiler::IR::PushData::Window push_data) {
+                                           ShaderRecompiler::IR::PushData::Window push_data,
+                                           std::span<const uint32_t>              code) {
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 	                                         Common::DebugCounters::Counter::ShaderCompileNs,
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
@@ -244,13 +313,9 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	                                               program.specialization, push_data);
 	auto info = std::move(result.program).TakeCompiledInfo();
 
-	// The same inputs give the same module id across runs.
 	const auto function_code = program.FunctionCode();
-	ShaderRecompiler::IR::Writer inputs;
-	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
-	                            info.bindings.push_data_start_dword, program.specialization);
-	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
-	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+	const auto id = ModuleId(key, info.bindings.push_data_start_dword, program.specialization,
+	                         function_code);
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
@@ -285,6 +350,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	// Programs with GPU-selected calls depend on their callees' current code.
 	if (program.call_source == nullptr) {
 		StoreModule(key, program, module, result.spirv);
+		StoreSource(key, module, options, code, push_data);
 	}
 	return module;
 }
@@ -326,7 +392,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	m_lookup_key.user_data_count = params.user_data_count;
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
 	auto entry = m_program_cache.find(m_lookup_key);
+	options.shader_hash = params.hash;
+	options.user_data   = user_data;
+	options.back_code   = params.back_code;
 	const auto bind = [&](const ShaderModule& module) {
+		// A module loaded from the shader store gets its source recorded on first use.
+		if (!module.has_source && entry->second.call_source == nullptr) {
+			StoreSource(entry->first, module, options, params.code, push_data);
+		}
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
 		return &module;
@@ -345,9 +418,6 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (module != nullptr) return bind(*module);
 	}
 
-	options.shader_hash     = params.hash;
-	options.user_data       = user_data;
-	options.back_code       = params.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 	ShaderRecompiler::ShaderSource source;
@@ -394,7 +464,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 	}
 	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
-	                          push_data));
+	                          push_data, params.code));
 }
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
@@ -516,6 +586,7 @@ void PipelineCache::CheckpointDriverCache() {
 
 void PipelineCache::Save() {
 	m_store.Finish();
+	m_sources.Finish();
 	if (m_driver_cache_dirty) {
 		m_driver_cache_dirty = false;
 		WriteDriverCache();

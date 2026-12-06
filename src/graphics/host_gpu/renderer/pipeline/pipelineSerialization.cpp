@@ -9,10 +9,12 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
 #include <ranges>
+#include <unordered_set>
 #include <xxhash.h>
 #include <zstd.h>
 
@@ -33,7 +35,7 @@ using ShaderRecompiler::IR::IoAll;
 using ShaderRecompiler::IR::Reader;
 using ShaderRecompiler::IR::Writer;
 
-enum class Record : uint8_t { Module, GraphicsPipeline, TessellationLayout };
+enum class Record : uint8_t { Module, GraphicsPipeline, TessellationLayout, Source };
 
 // Precedes each record's zstd frame.
 struct Frame {
@@ -79,16 +81,65 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 	return std::move(header.bytes);
 }
 
+static_assert(std::is_trivially_copyable_v<ShaderComputeInputInfo> &&
+              std::is_trivially_copyable_v<ShaderPixelInputInfo> &&
+              std::is_trivially_copyable_v<ShaderVertexInputInfo>);
+
+// The source store changes only when these layouts do; bump the version for any other change
+// to what a source record means.
+std::vector<uint8_t> SourceHeader() {
+	constexpr uint32_t Magic = 0x4352534bu, Version = 1u; // "KSRC"
+	Writer             header;
+	const uint32_t     fields[] = {Magic,
+	                               Version,
+	                               sizeof(ShaderComputeInputInfo),
+	                               sizeof(ShaderPixelInputInfo),
+	                               sizeof(ShaderVertexInputInfo),
+	                               sizeof(GraphicsPipelineKey),
+	                               sizeof(ShaderTessellationInputInfo)};
+	header.Raw(fields, sizeof(fields));
+	return std::move(header.bytes);
+}
+
+// One decompressed record off the front of `records`; empty once they end or one is damaged.
+std::vector<uint8_t> NextRecord(std::span<const uint8_t>& records) {
+	Frame frame;
+	if (records.size() < sizeof(frame)) return {};
+	std::memcpy(&frame, records.data(), sizeof(frame));
+	if (records.size() - sizeof(frame) < frame.compressed_size) return {};
+	const auto compressed = records.subspan(sizeof(frame), frame.compressed_size);
+	if (XXH3_64bits(compressed.data(), compressed.size()) != frame.checksum ||
+	    ZSTD_getFrameContentSize(compressed.data(), compressed.size()) != frame.raw_size ||
+	    frame.raw_size == 0) {
+		return {};
+	}
+	std::vector<uint8_t> raw(frame.raw_size);
+	if (ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size()) != raw.size()) {
+		return {};
+	}
+	records = records.subspan(sizeof(frame) + compressed.size());
+	return raw;
+}
+
 // Record fields, shared by writing and reading.
 template <class S, class Key> void IoKey(S& io, Key& key) {
 	auto& [stage, hash, user_data_count, static_state] = key;
 	IoAll(io, stage, hash, user_data_count, static_state);
 }
 
+template <class S, class Source> void IoSource(S& io, Source& source) {
+	IoAll(io, source.id);
+	IoKey(io, source.key);
+	IoAll(io, source.stage, source.wave_size, source.user_data_base, source.code, source.user_data,
+	      source.back_code, source.input_info, source.push_data.begin, source.push_data.end,
+	      source.specialization);
+}
+
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle comes from the SPIR-V; stored programs have no function code.
 	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task, guest_hash, guest_words,
-	       spirv_words] = stage;
+	       spirv_words, has_source] = stage;
+	(void)has_source;
 	(void)guest_hash;
 	(void)guest_words;
 	(void)spirv_words;
@@ -178,6 +229,27 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	}
 	// A damaged record ends the store; the records before it stay.
 	m_store.Open(path, header, reusable ? bytes.size() - records.size() : 0);
+
+	auto sources_path = path;
+	sources_path.replace_extension(".sources");
+	// After a rebuild of the emulator the shader store is void, but what it was made from is not.
+	if (auto sources = OpenSources(sources_path, !reusable); !sources.empty()) {
+		Rebuild(sources);
+	}
+	// A shader store from before the source store existed holds these; copy them over.
+	m_loading_sources = true;
+	for (const auto& key: m_graphics_pipelines | std::views::keys) {
+		StorePipeline(key);
+	}
+	for (const auto& [key, layout]: m_tess_layouts) {
+		StoreLayout(key, layout);
+	}
+	m_loading_sources = false;
+	for (auto& program: m_program_cache | std::views::values) {
+		for (auto& module: program.modules) {
+			module.has_source = m_source_ids.contains(module.id);
+		}
+	}
 
 	const auto modules = MapModules();
 	std::vector<Common::UniqueFunction<void>> jobs;
@@ -297,23 +369,184 @@ void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
 	m_store.Append(std::move(record.bytes));
 }
 
-void PipelineCache::StorePipeline(const GraphicsPipelineKey& key) {
-	if (!m_store) {
-		return;
+// The source store keeps one copy of each pipeline key and tessellation layout.
+void PipelineCache::StoreShared(std::vector<uint8_t>&& record) {
+	if (m_sources && m_source_records.insert(XXH3_64bits(record.data(), record.size())).second) {
+		m_sources.Append(std::vector<uint8_t>(record));
 	}
+	if (m_store && !m_loading_sources) {
+		m_store.Append(std::move(record));
+	}
+}
+
+void PipelineCache::StorePipeline(const GraphicsPipelineKey& key) {
 	Writer record;
 	IoAll(record, Record::GraphicsPipeline);
 	record.Raw(&key, sizeof(key));
-	m_store.Append(std::move(record.bytes));
+	StoreShared(std::move(record.bytes));
 }
 
 void PipelineCache::StoreLayout(uint64_t key, const ShaderTessellationInputInfo& layout) {
-	if (!m_store) {
-		return;
-	}
 	Writer record;
 	IoAll(record, Record::TessellationLayout, key, layout);
-	m_store.Append(std::move(record.bytes));
+	StoreShared(std::move(record.bytes));
+}
+
+void PipelineCache::StoreSource(const ProgramKey& key, const ShaderModule& module,
+                                const ShaderRecompiler::CompileOptions& options,
+                                std::span<const uint32_t>               code,
+                                ShaderRecompiler::IR::PushData::Window  push_data) {
+	module.has_source = true;
+	if (!m_sources || !m_source_ids.insert(module.id).second) {
+		return;
+	}
+	ModuleSource source {.id             = module.id,
+	                     .key            = key,
+	                     .stage          = options.stage,
+	                     .wave_size      = options.wave_size,
+	                     .user_data_base = options.user_data_base,
+	                     .code           = {code.begin(), code.end()},
+	                     .user_data      = {options.user_data.begin(), options.user_data.end()},
+	                     .back_code      = {options.back_code.begin(), options.back_code.end()},
+	                     .push_data      = push_data,
+	                     .specialization = module.specialization};
+	// The runtime pointers mean nothing later, and must not make equal inputs differ.
+	const auto capture = [&](auto info) {
+		info.stage = {};
+		source.input_info.resize(sizeof(info));
+		std::memcpy(source.input_info.data(), static_cast<const void*>(&info), sizeof(info));
+	};
+	if (options.stage == ShaderType::Compute) {
+		capture(*options.input_info.compute);
+	} else if (options.stage == ShaderType::Pixel) {
+		capture(*options.input_info.pixel);
+	} else {
+		capture(*options.input_info.vertex);
+	}
+	Writer record;
+	IoAll(record, Record::Source);
+	IoSource(record, source);
+	m_sources.Append(std::move(record.bytes));
+}
+
+std::vector<PipelineCache::ModuleSource>
+PipelineCache::OpenSources(const std::filesystem::path& path, bool rebuild) {
+	const auto           header = SourceHeader();
+	std::vector<uint8_t> bytes;
+	if (Common::File file;
+	    Common::File::IsFileExisting(path) && file.Open(path, Common::File::Mode::Read)) {
+		bytes.resize(file.Size());
+		uint32_t read = 0;
+		file.Read(bytes.data(), static_cast<uint32_t>(bytes.size()), &read);
+		bytes.resize(read);
+	}
+	auto       records = std::span<const uint8_t>(bytes);
+	const bool usable =
+	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
+	std::vector<ModuleSource>    sources;
+	std::unordered_set<uint64_t> distinct;
+	size_t                       recorded = 0;
+	if (usable) {
+		records = records.subspan(header.size());
+		for (auto remaining = records;; records = remaining) {
+			const auto raw = NextRecord(remaining);
+			if (raw.empty()) break;
+			Reader reader {raw};
+			auto   type = Record::Module;
+			IoAll(reader, type);
+			const auto complete = [&] { return reader.ok && reader.bytes.empty(); };
+			if (type == Record::Source) {
+				ModuleSource source;
+				IoSource(reader, source);
+				if (!complete()) break;
+				m_source_ids.insert(source.id);
+				// A module recorded again under a later build's id is the same source: skip the
+				// record type and the id.
+				const auto content = raw.size() > 9 ? XXH3_64bits(raw.data() + 9, raw.size() - 9) : 0;
+				recorded++;
+				if (distinct.insert(content).second && rebuild) sources.push_back(std::move(source));
+			} else if (type == Record::GraphicsPipeline) {
+				GraphicsPipelineKey key;
+				reader.Raw(&key, sizeof(key));
+				if (!complete()) break;
+				m_source_records.insert(XXH3_64bits(raw.data(), raw.size()));
+				if (rebuild) m_graphics_pipelines.try_emplace(key);
+			} else if (type == Record::TessellationLayout) {
+				uint64_t                    key = 0;
+				ShaderTessellationInputInfo layout;
+				IoAll(reader, key, layout);
+				if (!complete()) break;
+				m_source_records.insert(XXH3_64bits(raw.data(), raw.size()));
+				if (rebuild) m_tess_layouts.try_emplace(key, layout);
+			} else {
+				break;
+			}
+		}
+	}
+	Log::WriteToConsoleAndLog(fmt::format("Shader cache: {} module sources on record, {} distinct\n",
+	                                      recorded, distinct.size()));
+	// A damaged record ends the store; the records before it stay.
+	m_sources.Open(path, header, usable ? bytes.size() - records.size() : 0);
+	return sources;
+}
+
+void PipelineCache::Rebuild(std::vector<ModuleSource>& sources) {
+	const auto start = std::chrono::steady_clock::now();
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader cache: retranslating {} modules from their sources with {} threads\n",
+	    sources.size(), Common::ParallelThreads()));
+	std::vector<BuiltModule> built(sources.size());
+	std::atomic<size_t>      done {0};
+	Common::ParallelFor(sources.size(), [&](size_t i) {
+		built[i] = BuildFromSource(sources[i]);
+		if (const auto count = done.fetch_add(1) + 1; count % 250 == 0) {
+			std::printf("Shader cache: retranslated %zu of %zu\n", count, sources.size());
+		}
+	});
+	size_t kept = 0, renamed = 0;
+	for (size_t i = 0; i < sources.size(); i++) {
+		if (!built[i].built) continue;
+		// The source store names the module by the id it had when recorded.
+		if (built[i].module.id != sources[i].id) {
+			renamed++;
+			m_source_ids.erase(sources[i].id);
+			m_source_ids.insert(built[i].module.id);
+		}
+		const auto [program, inserted] = m_program_cache.try_emplace(sources[i].key);
+		if (inserted &&
+		    !ShaderRecompiler::IR::LoadResourcePlan(built[i].plan, program->second.resource_plan)) {
+			m_program_cache.erase(program);
+			continue;
+		}
+		if (std::ranges::find(program->second.modules, built[i].module.id, &ShaderModule::id) !=
+		    program->second.modules.end()) {
+			continue;
+		}
+		built[i].module.module = CompileSPV(built[i].spirv, m_graphics.device);
+		auto& module = program->second.modules.emplace_back(std::move(built[i].module));
+		StoreModule(program->first, program->second, module, built[i].spirv);
+		kept++;
+	}
+	// The pipeline keys and layouts loaded with the sources go into the new shader store too.
+	if (m_store) {
+		for (const auto& key: m_graphics_pipelines | std::views::keys) {
+			Writer record;
+			IoAll(record, Record::GraphicsPipeline);
+			record.Raw(&key, sizeof(key));
+			m_store.Append(std::move(record.bytes));
+		}
+		for (const auto& [key, layout]: m_tess_layouts) {
+			Writer record;
+			IoAll(record, Record::TessellationLayout, key, layout);
+			m_store.Append(std::move(record.bytes));
+		}
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader cache: retranslated {} of {} modules ({} under a new id) in {} ms\n", kept,
+	    sources.size(), renamed,
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+	                                                          start)
+	        .count()));
 }
 
 PipelineCache::ModuleMap PipelineCache::MapModules() const {
