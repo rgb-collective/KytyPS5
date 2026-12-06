@@ -78,6 +78,7 @@ struct Census {
 	uint64_t cpu_writes        = 0;
 	uint64_t submissions       = 0;
 	uint64_t ace               = 0;
+	uint64_t counter_dumps     = 0;
 };
 
 // Used only on the engine queue's worker thread.
@@ -91,10 +92,16 @@ struct State {
 	bool                                                               prove      = false;
 	bool                                                               describe   = false;
 	// KYTY_NEO_DIRECT_TRACE=<first>,<last>: frames whose draws and dispatches are listed in the dump
-	// directory, one file per frame, with the targets and depth state of each draw.
+	// directory, one file per frame, with the targets and depth state of each draw. With a leading
+	// '+' the range counts from the first frame that has an indirect draw, which is where a GPU
+	// driven game starts rendering its world; loading takes a different number of frames each run.
 	uint64_t                                                           trace_first = 1;
 	uint64_t                                                           trace_last  = 0;
+	bool                                                               trace_relative = false;
+	uint64_t                                                           trace_base     = 0;
+	// Per records buffer of a traced frame: how many records each of its megabytes held.
 	FILE*                                                              trace_file  = nullptr;
+	std::vector<uint64_t>                                              watch_only;
 	uint64_t                                                           trace_frame = 0;
 	// What has been recorded since the last flush, kept while operations are described.
 	std::vector<std::string>                                           recorded;
@@ -213,21 +220,88 @@ void Record(std::string op) {
 	}
 }
 
-bool Tracing() {
-	return g.frames >= g.trace_first && g.frames <= g.trace_last && !g.dump_dir.empty();
+bool Tracing();
+
+// KYTY_NEO_DIRECT_SNAP=<hex address>:<hex size>[,...]: keeps those ranges of guest memory as they
+// are at the flip of every traced frame, to look for the game state that goes with a kind of frame.
+void SnapMemory() {
+	static const std::vector<std::pair<uint64_t, uint64_t>> ranges = [] {
+		std::vector<std::pair<uint64_t, uint64_t>> out;
+		const char*                                text = std::getenv("KYTY_NEO_DIRECT_SNAP");
+		while (text != nullptr && *text != 0) {
+			char*      end     = nullptr;
+			const auto address = std::strtoull(text, &end, 16);
+			const auto size    = *end == ':' ? std::strtoull(end + 1, &end, 16) : 0;
+			if (size != 0) {
+				out.emplace_back(address, size);
+			}
+			text = *end == ',' ? end + 1 : nullptr;
+		}
+		return out;
+	}();
+	if (ranges.empty() || g.dump_dir.empty() || !Tracing()) {
+		return;
+	}
+	std::vector<uint8_t> piece(size_t {1} << 20u);
+	for (const auto& [address, size]: ranges) {
+		auto* file = std::fopen(fmt::format("{}/snap-{:05}-{:x}.bin", g.dump_dir, g.frames, address).c_str(), "wb");
+		for (uint64_t done = 0; file != nullptr && done < size; done += piece.size()) {
+			const auto part = std::min<uint64_t>(piece.size(), size - done);
+			if (!LibKernel::Memory::TryCopyGuestMemory(address + done, piece.data(), part)) {
+				std::fill(piece.begin(), piece.end(), 0);
+			}
+			std::fwrite(piece.data(), 1, part, file);
+		}
+		if (file != nullptr) {
+			std::fclose(file);
+		}
+	}
 }
 
+bool Tracing() {
+	if (g.trace_relative && g.trace_base == 0) {
+		if (g.census.indirect_draws == 0) {
+			return false;
+		}
+		g.trace_base = g.frames;
+		Log("tracing counts from frame {}, the first with an indirect draw", g.trace_base);
+	}
+	return g.frames >= g.trace_base + g.trace_first && g.frames <= g.trace_base + g.trace_last && !g.dump_dir.empty();
+}
+
+void DumpTargets(const std::string& stage = {});
+
 void Trace(const std::string& line) {
+	// KYTY_NEO_DIRECT_WATCH=<n>[:<address>,...]: in traced frames, dumps the targets (or only the
+	// named ones) as they are before every n-th traced launch, to find the pass that spoils one.
+	static const std::pair<uint64_t, std::vector<uint64_t>> watch = [] {
+		std::pair<uint64_t, std::vector<uint64_t>> out {};
+		if (const char* text = std::getenv("KYTY_NEO_DIRECT_WATCH")) {
+			char* end = nullptr;
+			out.first = std::strtoull(text, &end, 0);
+			while (end != nullptr && (*end == ':' || *end == ',')) {
+				out.second.push_back(std::strtoull(end + 1, &end, 16));
+			}
+		}
+		return out;
+	}();
+	static uint64_t lines = 0;
 	if (g.trace_file == nullptr || g.trace_frame != g.frames) {
 		if (g.trace_file != nullptr) {
 			std::fclose(g.trace_file);
 		}
+		lines         = 0;
 		g.trace_frame = g.frames;
 		g.trace_file  = std::fopen(fmt::format("{}/trace-{:05}.txt", g.dump_dir, g.frames).c_str(), "a");
 	}
 	if (g.trace_file != nullptr) {
 		std::fprintf(g.trace_file, "%s\n", line.c_str());
 		std::fflush(g.trace_file);
+	}
+	if (watch.first != 0 && lines++ % watch.first == 0 && Driving()) {
+		g.watch_only = watch.second;
+		DumpTargets(fmt::format("-s{:05}", lines - 1));
+		g.watch_only.clear();
 	}
 }
 
@@ -315,8 +389,9 @@ void EnsureOpen() {
 	g.alone   = hashes("KYTY_NEO_DIRECT_ALONE");
 	g.ordered = hashes("KYTY_NEO_DIRECT_ORDERED");
 	if (const char* text = std::getenv("KYTY_NEO_DIRECT_TRACE")) {
-		char* end     = nullptr;
-		g.trace_first = std::strtoull(text, &end, 0);
+		char* end        = nullptr;
+		g.trace_relative = *text == '+';
+		g.trace_first    = std::strtoull(text, &end, 0);
 		g.trace_last  = *end == ',' ? std::strtoull(end + 1, nullptr, 0) : g.trace_first;
 	}
 	g.describe   = g.log_ops || g.flush_each || g.prove || g.trace_last >= g.trace_first;
@@ -432,6 +507,7 @@ struct QueueState {
 	Shadow                      shader {Pm4::SH_NUM};
 	Shadow                      uconfig {Pm4::UC_NUM};
 	uint64_t                    compute_base = 0;
+	uint64_t                    draw_base    = 0;
 	std::array<BoundProgram, 6> bound {};
 	// Context registers the guest set aside with a context state push.
 	std::vector<Shadow> saved_context;
@@ -521,6 +597,111 @@ bool IsDeferredShaderRegister(uint32_t offset) {
 		}
 	}
 	return false;
+}
+
+// With KYTY_NEO_DIRECT_TRACE_TABLES=<words>, follows a traced launch's user data: each pair of
+// registers that reads as a guest address gets a line with the memory it points at.
+void TraceTables(const Shadow& registers, uint32_t first, uint32_t count) {
+	static const size_t words = [] {
+		const char* text = std::getenv("KYTY_NEO_DIRECT_TRACE_TABLES");
+		return text != nullptr ? std::min<size_t>(std::strtoull(text, nullptr, 0), 4096) : size_t {0};
+	}();
+	// KYTY_NEO_DIRECT_TRACE_LISTS=<bytes> adds that much of each list a launch's own table names.
+	static const size_t lists = [] {
+		const char* text = std::getenv("KYTY_NEO_DIRECT_TRACE_LISTS");
+		return text != nullptr ? std::min<size_t>(std::strtoull(text, nullptr, 0), size_t {1} << 20u) : size_t {0};
+	}();
+	// KYTY_NEO_DIRECT_TRACE_RECORDS=<slot>:<offset>:<bytes> names a buffer descriptor, at that byte
+	// offset in the table that user data slot points at, whose buffer holds records that the
+	// entries of a launch's first list of 32-bit values are byte offsets of.
+	struct Records {
+		uint32_t slot   = 0;
+		uint64_t offset = 0;
+		size_t   bytes  = 0;
+	};
+	static const Records records = [] {
+		Records     out;
+		const char* text = std::getenv("KYTY_NEO_DIRECT_TRACE_RECORDS");
+		char*       end  = nullptr;
+		if (text != nullptr) {
+			out.slot   = static_cast<uint32_t>(std::strtoul(text, &end, 0));
+			out.offset = *end == ':' ? std::strtoull(end + 1, &end, 0) : 0;
+			out.bytes  = *end == ':' ? std::min<size_t>(std::strtoull(end + 1, &end, 0), 4096) : 0;
+		}
+		return out;
+	}();
+	if (words == 0) {
+		return;
+	}
+	uint64_t records_base = 0;
+	bool     recorded     = false;
+	if (records.bytes != 0 && records.slot + 1 < count) {
+		const auto table =
+		    uint64_t {registers.Or(first + records.slot)} | (uint64_t {registers.Or(first + records.slot + 1u) & 0xffu} << 32u);
+		std::array<uint32_t, 2> descriptor {};
+		if (LibKernel::Memory::TryCopyGuestMemory(table + records.offset, descriptor.data(), sizeof(descriptor))) {
+			records_base = uint64_t {descriptor[0]} | (uint64_t {descriptor[1] & 0xffu} << 32u);
+			Trace(fmt::format("  records at {:#x} ({:#x} {:#x})", records_base, descriptor[0], descriptor[1]));
+		}
+	}
+	std::vector<uint32_t> memory(words);
+	for (uint32_t slot = 0; slot + 1 < count; ++slot) {
+		const auto high = registers.Or(first + slot + 1u);
+		if (high == 0 || high > 0xffu) {
+			continue;
+		}
+		const auto address = uint64_t {registers.Or(first + slot)} | (uint64_t {high} << 32u);
+		if (!LibKernel::Memory::TryCopyGuestMemory(address, memory.data(), words * sizeof(uint32_t))) {
+			continue;
+		}
+		auto line = fmt::format("  table {} {:#x}:", slot, address);
+		for (const auto word: memory) {
+			line += fmt::format(" {:x}", word);
+		}
+		Trace(line);
+		// The table's buffer descriptors of small elements: the lists a launch works through.
+		for (size_t index = 0; lists != 0 && slot >= 4 && index + 3 < words;) {
+			const auto stride = memory[index + 1] >> 16u;
+			const auto top    = memory[index + 1] & 0xffffu;
+			if (top == 0 || top > 0xffu || stride == 0 || stride > 16 || (memory[index + 3] & 0xfffu) != 0x204u) {
+				++index;
+				continue;
+			}
+			const auto            base = uint64_t {memory[index]} | (uint64_t {top} << 32u);
+			const auto            size = std::min<size_t>(size_t {memory[index + 2]} * stride, lists) / 4u;
+			std::vector<uint32_t> list(size);
+			if (size != 0 && LibKernel::Memory::TryCopyGuestMemory(base, list.data(), size * sizeof(uint32_t))) {
+				auto text = fmt::format("    list {:#x} stride {} count {}:", base, stride, memory[index + 2]);
+				for (const auto word: list) {
+					text += fmt::format(" {:x}", word);
+				}
+				Trace(text);
+				// Each distinct entry of a list of offsets, read as a record in the records buffer.
+				if (records_base != 0 && stride == 4 && !recorded) {
+					recorded = true;
+					std::vector<uint32_t> seen;
+					std::vector<uint32_t> record(records.bytes / 4u);
+					for (const auto entry: list) {
+						if (std::find(seen.begin(), seen.end(), entry) != seen.end()) {
+							continue;
+						}
+						seen.push_back(entry);
+						if (!LibKernel::Memory::TryCopyGuestMemory(records_base + entry, record.data(),
+						                                           record.size() * sizeof(uint32_t))) {
+							continue;
+						}
+						auto row = fmt::format("    record {:x}:", entry);
+						for (const auto word: record) {
+							row += fmt::format(" {:x}", word);
+						}
+						Trace(row);
+					}
+				}
+			}
+			index += 4;
+		}
+		++slot;
+	}
 }
 
 bool IsPassedShaderRegister(uint32_t offset) {
@@ -731,6 +912,7 @@ void EmitDispatch(const Shadow& sh, bool indirect, std::array<uint32_t, 3> count
 				line += fmt::format(" {:x}", sh.Or(Pm4::COMPUTE_USER_DATA_0 + slot));
 			}
 			Trace(line);
+			TraceTables(sh, Pm4::COMPUTE_USER_DATA_0, 12);
 			DumpTraced(program);
 		}
 	}
@@ -932,10 +1114,11 @@ bool ReadSurface(uint64_t address, uint32_t width, uint32_t height, uint32_t sw_
 	return true;
 }
 
-void DumpTargets() {
+void DumpTargets(const std::string& stage) {
 	uint32_t written = 0;
 	for (const auto& [address, target]: g.targets) {
-		if (target.frame + 1 < g.frames) {
+		if (target.frame + 1 < g.frames ||
+		    (!g.watch_only.empty() && std::ranges::find(g.watch_only, address) == g.watch_only.end())) {
 			continue;
 		}
 		const auto format = (target.info >> 2u) & 0x1fu;
@@ -958,8 +1141,8 @@ void DumpTargets() {
 		std::vector<uint8_t> rgba;
 		ConvertRows(raw, format, (target.info >> 11u) & 3u, rgba);
 		const auto nonzero = std::ranges::count_if(raw, [](uint32_t value) { return value != 0; });
-		const auto path    = fmt::format("{}/target-{:05}-{:x}-{}x{}-f{:x}-m{:x}.ppm", g.dump_dir, g.frames, address,
-		                                 width, height, format, mode);
+		const auto path    = fmt::format("{}/target-{:05}{}-{:x}-{}x{}-f{:x}-m{:x}.ppm", g.dump_dir, g.frames, stage,
+		                                 address, width, height, format, mode);
 		WritePpm(path, rgba.data(), width, height, 2);
 		Log("target {:#x}: {}x{} format {:#x} mode {:#x} info {:#x} meta {:#x}, {} of {} elements nonzero -> {}", address,
 		    width, height, format, mode, target.info, target.Meta(), nonzero, raw.size(), path);
@@ -1023,6 +1206,7 @@ bool DoFlip(const NeoQueue::Flip& flip) {
 		                      flip.index);
 		return false;
 	}
+	SnapMemory();
 	++g.frames;
 	std::vector<uint8_t> rgba(size_t {info->width} * info->height * 4u);
 	uint64_t             nonzero = 0;
@@ -1095,13 +1279,13 @@ bool DoFlip(const NeoQueue::Flip& flip) {
 	const auto& p   = g.frame_census;
 	Log("frame {}: buffer {:#x} {}x{} ({}); {} of {} pixels nonzero; {} draws, {} indirect, {} indexed indirect, "
 	    "{} dispatches, {} indirect dispatches, {} skipped, {} flushes, {} releases, {} CPU writes, "
-	    "{} submissions, {} ACE; GPU {:.1f} ms in {} submits, {} programs, memory {}+{} MiB; {:.1f} ms since the last "
+	    "{} submissions, {} ACE, {} counter dumps; GPU {:.1f} ms in {} submits, {} programs, memory {}+{} MiB; {:.1f} ms since the last "
 	    "frame",
 	    g.frames, info->address, info->width, info->height, source, nonzero, uint64_t {info->width} * info->height,
 	    c.draws - p.draws, c.indirect_draws - p.indirect_draws, c.indexed_indirect - p.indexed_indirect,
 	    c.dispatches - p.dispatches, c.indirect_dispatch - p.indirect_dispatch, c.skipped - p.skipped,
 	    c.flushes - p.flushes, c.releases - p.releases, c.cpu_writes - p.cpu_writes, c.submissions - p.submissions,
-	    c.ace - p.ace, static_cast<double>(stats.gpu_ns - g.frame_stats.gpu_ns) / 1e6,
+	    c.ace - p.ace, c.counter_dumps - p.counter_dumps, static_cast<double>(stats.gpu_ns - g.frame_stats.gpu_ns) / 1e6,
 	    stats.submits - g.frame_stats.submits, stats.lowered, stats.backing_bytes >> 20u, stats.guest_bytes >> 20u,
 	    std::chrono::duration<double, std::milli>(now - g.frame_start).count());
 	g.frame_census = g.census;
@@ -1426,7 +1610,27 @@ private:
 		    cx.Or(Pm4::DB_DEPTH_SIZE_XY));
 		line += fmt::format(" | vp {:#x} {:#x} su {:#x}", cx.Or(Pm4::PA_CL_VPORT_XSCALE),
 		                    cx.Or(Pm4::PA_CL_VPORT_YSCALE), cx.Or(Pm4::PA_SU_SC_MODE_CNTL));
+		// What tells one object's draw from another's: the user data of the pixel and geometry
+		// stages, and the arguments of an indirect draw as the guest memory holds them now.
+		for (const auto low: {uint32_t {Pm4::SPI_SHADER_PGM_LO_PS}, uint32_t {Pm4::SPI_SHADER_PGM_LO_GS}}) {
+			line += fmt::format(" | ud {:#x}", low);
+			for (uint32_t slot = 0; slot < 16; ++slot) {
+				line += fmt::format(" {:x}", state.shader.Or(low + 4u + slot));
+			}
+		}
+		const auto opcode = (packet[0] >> 8u) & 0xffu;
+		if ((opcode == Pm4::IT_DRAW_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_INDIRECT) && packet.size() > 1) {
+			std::array<uint32_t, 5> args {};
+			const auto              address = state.draw_base + packet[1];
+			line += fmt::format(" | args {:#x}", address);
+			if (LibKernel::Memory::TryCopyGuestMemory(address, args.data(), sizeof(args))) {
+				for (const auto word: args) {
+					line += fmt::format(" {:x}", word);
+				}
+			}
+		}
 		Trace(line);
+		TraceTables(state.shader, Pm4::SPI_SHADER_PGM_LO_GS + 4u, 16);
 	}
 
 	void Draw(std::span<const uint32_t> packet) {
@@ -1501,6 +1705,41 @@ private:
 		if (selector != 0u && selector != 3u) {
 			Interrupt(m_compute ? 0x20u : 0u, body[6]);
 		}
+	}
+
+	// PIXEL_PIPE_STAT_DUMP: the depth blocks write their counters of passed samples to memory, which
+	// is how the guest asks whether something it drew is visible (it dumps before and after and its
+	// CPU subtracts). A PS5 result has a counter for each of 16 depth blocks, bit 63 marking one as
+	// written. This GPU has fewer blocks and names the event ZPASS_DONE, so the blocks it lacks are
+	// given a written count of zero first and the hardware then overwrites its own.
+	void CounterDump(uint32_t index, uint64_t address) {
+		++g.census.counter_dumps;
+		if (address == 0 || (address & 7u) != 0) {
+			return;
+		}
+		if (!Driving()) {
+			// A dry run has no depth blocks: every dump counts one more passed sample than the one
+			// before, so whatever the guest tests reads as visible.
+			static uint64_t passed = 0;
+			++passed;
+			for (uint64_t block = 0; block < 16; ++block) {
+				const uint64_t value = (uint64_t {1} << 63u) | passed;
+				LibKernel::Memory::TryCopyToGuestMemory(address + block * 16u, &value, sizeof(value));
+			}
+			return;
+		}
+		static bool told = false;
+		if (!told && m_state != nullptr) {
+			told = true;
+			Log("the guest dumps depth sample counters (first at {:#x}, index {}, DB_COUNT_CONTROL {:#x})", address,
+			    index, m_state->context.Or(Pm4::DB_COUNT_CONTROL));
+		}
+		for (uint64_t block = 0; block < 16; ++block) {
+			StoreWords(address + block * 16u, std::array {0u, 0x80000000u});
+		}
+		NativePacket(std::array {0xc0024600u, 0x15u | (index << 8u), static_cast<uint32_t>(address),
+		                         static_cast<uint32_t>(address >> 32u)},
+		             3);
 	}
 
 	void StoreWords(uint64_t address, std::span<const uint32_t> words) {
@@ -1666,6 +1905,7 @@ private:
 					if ((flags & 2u) != 0 || m_compute) {
 						m_state->compute_base = Address(body[1], body[2]);
 					} else {
+						m_state->draw_base = Address(body[1], body[2]);
 						NativePacket(words.first(size), 2, (opcode << 16u) | (body[0] & 0xfu));
 					}
 				}
@@ -1702,6 +1942,11 @@ private:
 				}
 				break;
 			case Pm4::IT_EVENT_WRITE:
+				if (!body.empty() && (body[0] & 0x3fu) == 0x39u && body.size() == 3) {
+					CounterDump((body[0] >> 8u) & 7u, Address(body[1], body[2]));
+					break;
+				}
+				[[fallthrough]];
 			case Pm4::IT_ACQUIRE_MEM:
 			case Pm4::IT_PFP_SYNC_ME:
 			case Pm4::IT_SURFACE_SYNC:
