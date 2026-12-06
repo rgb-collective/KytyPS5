@@ -1305,6 +1305,12 @@ int KYTY_SYSV_ABI FontOpenFontInstance(FontHandle font_handle, void* setup_font,
 int KYTY_SYSV_ABI FontCloseFont(FontHandle font_handle) {
 	PRINT_NAME();
 
+	// A console refuses a null handle, and a title can pass one to find out whether the library
+	// answers like the real one.
+	if (font_handle == nullptr) {
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+
 	auto* font = static_cast<FontState*>(font_handle);
 	delete font;
 
@@ -1809,7 +1815,7 @@ int KYTY_SYSV_ABI FontCharacterGetBidiLevel(FontTextCharacter text_character, in
 	PRINT_NAME();
 
 	if (text_character == nullptr || bidi_level == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	*bidi_level = 0;

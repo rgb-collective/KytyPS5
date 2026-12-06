@@ -317,6 +317,12 @@ struct VoicePort {
 static std::array<VoicePort, 256> g_voice_ports;
 static uint32_t                   g_next_voice_port_id = 1;
 static bool                       g_voice_started      = false;
+static bool                       g_voice_initialized  = false;
+
+constexpr int VOICE_ERROR_LIBVOICE_NOT_INIT     = static_cast<int>(0x804e0801u);
+constexpr int VOICE_ERROR_PORT_INVALID          = static_cast<int>(0x804e0804u);
+constexpr int VOICE_ERROR_ARGUMENT_INVALID      = static_cast<int>(0x804e0805u);
+constexpr int VOICE_ERROR_RESOURCE_INSUFFICIENT = static_cast<int>(0x804e0808u);
 
 static uint32_t alloc_voice_port(const VoicePortParam* param) {
 	for (uint32_t i = 0; i < static_cast<uint32_t>(g_voice_ports.size()) - 1; i++) {
@@ -358,7 +364,8 @@ static VoicePort* get_voice_port(uint32_t port_id) {
 
 int KYTY_SYSV_ABI VoiceInit(VoiceInitParam* /*param*/, int32_t /*version*/) {
 	PRINT_NAME();
-	g_voice_started = false;
+	g_voice_started     = false;
+	g_voice_initialized = true;
 	for (auto& port: g_voice_ports) {
 		port = {};
 	}
@@ -375,12 +382,12 @@ int KYTY_SYSV_ABI VoiceCreatePort(uint32_t* port_id, const VoicePortParam* param
 	PRINT_NAME();
 
 	if (port_id == nullptr) {
-		return -2142369787;
+		return VOICE_ERROR_ARGUMENT_INVALID;
 	}
 
 	const auto id = alloc_voice_port(param);
 	if (id == 0xff) {
-		return -2142369784;
+		return VOICE_ERROR_RESOURCE_INSUFFICIENT;
 	}
 
 	*port_id = id;
@@ -422,9 +429,16 @@ int KYTY_SYSV_ABI VoiceDisconnectIPortFromOPort(uint32_t input_port_id, uint32_t
 int KYTY_SYSV_ABI VoiceDeletePort(uint32_t port_id) {
 	PRINT_NAME();
 
-	if (auto* port = get_voice_port(port_id); port != nullptr) {
-		*port = {};
+	// A console refuses to delete a port that does not exist, and a title can call this with a
+	// port it never created to find out whether the library answers like the real one.
+	if (!g_voice_initialized) {
+		return VOICE_ERROR_LIBVOICE_NOT_INIT;
 	}
+	auto* port = get_voice_port(port_id);
+	if (port == nullptr) {
+		return VOICE_ERROR_PORT_INVALID;
+	}
+	*port = {};
 
 	return 0;
 }
@@ -432,7 +446,8 @@ int KYTY_SYSV_ABI VoiceDeletePort(uint32_t port_id) {
 int KYTY_SYSV_ABI VoiceEnd() {
 	PRINT_NAME();
 
-	g_voice_started = false;
+	g_voice_started     = false;
+	g_voice_initialized = false;
 	for (auto& port: g_voice_ports) {
 		port = {};
 	}
@@ -441,8 +456,16 @@ int KYTY_SYSV_ABI VoiceEnd() {
 	return 0;
 }
 
-int KYTY_SYSV_ABI VoiceStart(const VoiceStartParam* /*param*/) {
+int KYTY_SYSV_ABI VoiceStart(const VoiceStartParam* param) {
 	PRINT_NAME();
+
+	if (!g_voice_initialized) {
+		return VOICE_ERROR_LIBVOICE_NOT_INIT;
+	}
+	if (param == nullptr) {
+		return VOICE_ERROR_ARGUMENT_INVALID;
+	}
+
 	g_voice_started = true;
 	return 0;
 }
@@ -457,7 +480,7 @@ int KYTY_SYSV_ABI VoiceReadFromOPort(uint32_t /*output_port_id*/, void* data, ui
 	PRINT_NAME();
 
 	if (size == nullptr) {
-		return -2142369787;
+		return VOICE_ERROR_ARGUMENT_INVALID;
 	}
 
 	if (data != nullptr && *size != 0) {
@@ -473,7 +496,7 @@ int KYTY_SYSV_ABI VoiceWriteToIPort(uint32_t /*input_port_id*/, const void* /*da
 	PRINT_NAME();
 
 	if (size == nullptr) {
-		return -2142369787;
+		return VOICE_ERROR_ARGUMENT_INVALID;
 	}
 
 	return 0;
@@ -483,7 +506,7 @@ int KYTY_SYSV_ABI VoiceGetPortInfo(uint32_t port_id, VoicePortInfo* info) {
 	PRINT_NAME();
 
 	if (info == nullptr) {
-		return -2142369787;
+		return VOICE_ERROR_ARGUMENT_INVALID;
 	}
 
 	const auto* port = get_voice_port(port_id);
@@ -504,7 +527,7 @@ int KYTY_SYSV_ABI VoiceGetPortAttr(uint32_t /*port_id*/, int32_t attr, void* val
 	PRINT_NAME();
 
 	if (value == nullptr || size <= 0) {
-		return -2142369787;
+		return VOICE_ERROR_ARGUMENT_INVALID;
 	}
 
 	std::memset(value, 0, static_cast<size_t>(size));
@@ -520,12 +543,18 @@ int KYTY_SYSV_ABI VoiceGetPortAttr(uint32_t /*port_id*/, int32_t attr, void* val
 int KYTY_SYSV_ABI VoiceGetBitRate(uint32_t port_id, uint32_t* bitrate) {
 	PRINT_NAME();
 
+	if (!g_voice_initialized) {
+		return VOICE_ERROR_LIBVOICE_NOT_INIT;
+	}
 	if (bitrate == nullptr) {
-		return -2142369787;
+		return VOICE_ERROR_ARGUMENT_INVALID;
 	}
 
 	const auto* port = get_voice_port(port_id);
-	*bitrate         = (port != nullptr && port->bitrate != 0 ? port->bitrate : 48000);
+	if (port == nullptr) {
+		return VOICE_ERROR_PORT_INVALID;
+	}
+	*bitrate = (port->bitrate != 0 ? port->bitrate : 48000);
 
 	return 0;
 }
@@ -544,7 +573,7 @@ int KYTY_SYSV_ABI VoiceGetVolume(uint32_t port_id, float* volume) {
 	PRINT_NAME();
 
 	if (volume == nullptr) {
-		return -2142369787;
+		return VOICE_ERROR_ARGUMENT_INVALID;
 	}
 
 	const auto* port = get_voice_port(port_id);
