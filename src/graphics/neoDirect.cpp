@@ -2240,11 +2240,14 @@ private:
 
 Mode GetMode() {
 	static const Mode mode = [] {
-		const char* value = std::getenv("KYTY_NEO_DIRECT");
-		if (value == nullptr || *value == '\0' || std::string_view(value) == "0") {
+		// The guest's own commands and shaders drive the GPU unless the run asks for the older
+		// planner (KYTY_NEO_DIRECT=0), which only knows the draws it was taught.
+		const char*            value = std::getenv("KYTY_NEO_DIRECT");
+		const std::string_view text  = value != nullptr ? value : "";
+		if (text == "0" || text == "off") {
 			return Mode::Off;
 		}
-		return std::string_view(value) == "dry" ? Mode::Dry : Mode::Gpu;
+		return text == "dry" ? Mode::Dry : Mode::Gpu;
 	}();
 	return mode;
 }
