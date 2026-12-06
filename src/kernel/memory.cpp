@@ -419,6 +419,27 @@ public:
 		return gpu ? m_gpu_page_table_entries : m_cpu_page_table_entries;
 	}
 
+	// The 2 MiB pages that hold at least one committed range, each counted once. The count above
+	// charges a page again for every range that touches it, which a fragmented arena multiplies.
+	uint64_t CountDistinctPageTableEntries(bool gpu) const {
+		const int mask  = gpu ? (PROT_GPU_READ | PROT_GPU_WRITE)
+		                      : (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC);
+		uint64_t  count = 0;
+		uint64_t  next  = 0; // The first page not counted yet.
+		for (const auto& [start, range]: m_ranges) {
+			if (!IsCommittedRangeType(range.type) || (range.protection & mask) == 0) {
+				continue;
+			}
+			const auto first = std::max(range.start / PAGE_TABLE_GRANULARITY, next);
+			const auto end   = (End(range.start, range.size) - 1) / PAGE_TABLE_GRANULARITY + 1;
+			if (end > first) {
+				count += end - first;
+				next = end;
+			}
+		}
+		return count;
+	}
+
 private:
 	static uint64_t End(uint64_t start, uint64_t size) {
 		return (UINT64_MAX - start < size ? UINT64_MAX : start + size);
@@ -3562,8 +3583,8 @@ DebugStats GetDebugStats() {
 		stats.flexible_used = stats.flexible_total - g_flexible_memory->Available();
 	}
 	if (g_virtual_ranges != nullptr) {
-		stats.cpu_page_entries = g_virtual_ranges->CountPageTableEntries(false);
-		stats.gpu_page_entries = g_virtual_ranges->CountPageTableEntries(true);
+		stats.cpu_page_entries = g_virtual_ranges->CountDistinctPageTableEntries(false);
+		stats.gpu_page_entries = g_virtual_ranges->CountDistinctPageTableEntries(true);
 	}
 	return stats;
 }
