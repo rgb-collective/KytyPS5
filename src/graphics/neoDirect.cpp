@@ -99,6 +99,8 @@ struct State {
 	// directory, one file per frame, with the targets and depth state of each draw. With a leading
 	// '+' the range counts from the first frame that has an indirect draw, which is where a GPU
 	// driven game starts rendering its world; loading takes a different number of frames each run.
+	// Why work was sent to the GPU since the last flip.
+	std::map<std::string_view, uint32_t>                               flush_reasons;
 	uint64_t                                                           trace_first = 1;
 	uint64_t                                                           trace_last  = 0;
 	bool                                                               trace_relative = false;
@@ -557,6 +559,7 @@ void Flush(const char* why) {
 		return;
 	}
 	const Activity        activity(why);
+	++g.flush_reasons[why];
 	std::array<char, 512> error {};
 	if (neo_direct_flush(g.direct, error.data(), error.size()) != 0) {
 		DumpRecorded();
@@ -1426,6 +1429,14 @@ bool DoFlip(const NeoQueue::Flip& flip) {
 	    c.ace - p.ace, c.counter_dumps - p.counter_dumps, static_cast<double>(stats.gpu_ns - g.frame_stats.gpu_ns) / 1e6,
 	    stats.submits - g.frame_stats.submits, stats.lowered, stats.backing_bytes >> 20u, stats.guest_bytes >> 20u,
 	    std::chrono::duration<double, std::milli>(now - g.frame_start).count());
+	if (g.frames % 64u == 0) {
+		std::string reasons;
+		for (const auto& [why, count]: g.flush_reasons) {
+			reasons += fmt::format("{}{} for {}", reasons.empty() ? "" : ", ", count, why);
+		}
+		Log("frame {}: flushed {}", g.frames, reasons);
+	}
+	g.flush_reasons.clear();
 	g.frame_census = g.census;
 	g.frame_stats  = stats;
 	g.frame_start  = now;
@@ -1568,10 +1579,12 @@ private:
 				if (Compare(wait->function, value & wait->mask, wait->reference)) {
 					break;
 				}
-				if (attempt == 1 || !g.pending) {
+				static const bool patient = std::getenv("KYTY_NEO_DIRECT_EAGER_WAITS") == nullptr;
+				if (attempt == 1 || !g.pending || patient) {
+					// Another queue usually writes the value; if none does within the grace period,
+					// the owner of this queue runs the recorded work, which may be what writes it.
 					return false;
 				}
-				// The awaited value may come from work that is recorded and not yet run.
 				Flush("a blocked wait");
 			}
 			m_wait = {};
