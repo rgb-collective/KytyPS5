@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/hostStall.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -474,6 +475,8 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
+				// Lets guest watchdog sleeps leave out the time this thread is busy (common/hostStall.h).
+				const Common::HostStall::Scope host_busy(Common::HostStall::g_gpu_busy);
 				command();
 			}
 
@@ -488,6 +491,7 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
+			const Common::HostStall::Scope host_busy(Common::HostStall::g_gpu_busy);
 			return gpu->Process(submission);
 		}();
 
