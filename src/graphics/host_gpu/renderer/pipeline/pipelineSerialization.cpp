@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
+#include <iterator>
 #include <ranges>
 #include <unordered_set>
 #include <xxhash.h>
@@ -218,7 +219,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
 	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
-	    Common::ParallelThreads()));
+	    Common::AllThreads()));
 	auto       records = std::span<const uint8_t>(bytes);
 	const bool reusable =
 	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
@@ -259,15 +260,28 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 			CreateGraphicsPipeline(node.second, node.first, modules);
 		});
 	}
-	// A compute pipeline depends only on its module.
+	// A compute pipeline depends only on its module. The driver's compile time grows with the
+	// module's size, and the largest take many seconds each: started first, they run beside the
+	// rest instead of after it.
+	std::vector<const ShaderModule*> compute;
 	for (const auto* module: modules | std::views::values) {
 		if (module != nullptr && module->info.stage == ShaderType::Compute) {
-			jobs.emplace_back([this, module, &pipeline = m_compute_pipelines[module->id]] {
-				CreatePipelineInternal(m_graphics, pipeline, *module, m_driver_cache);
-			});
+			compute.push_back(module);
 		}
 	}
-	Common::ParallelFor(jobs.size(), [&](size_t i) { jobs[i](); });
+	std::ranges::sort(compute, [](const ShaderModule* a, const ShaderModule* b) {
+		return a->spirv_words != b->spirv_words ? a->spirv_words > b->spirv_words : a->id < b->id;
+	});
+	std::vector<Common::UniqueFunction<void>> large;
+	for (const auto* module: compute) {
+		large.emplace_back([this, module, &pipeline = m_compute_pipelines[module->id]] {
+			CreatePipelineInternal(m_graphics, pipeline, *module, m_driver_cache);
+		});
+	}
+	std::ranges::move(jobs, std::back_inserter(large));
+	jobs = std::move(large);
+	// Nothing else runs yet, so this takes every hardware thread.
+	Common::ParallelFor(jobs.size(), [&](size_t i) { jobs[i](); }, Common::AllThreads());
 	// A key with a stage missing from the store keeps no pipeline.
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });
@@ -324,7 +338,9 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				m_program_cache.erase(program);
 				return false;
 			}
-			module.module = CompileSPV(spirv, m_graphics.device);
+			module.module      = CompileSPV(spirv, m_graphics.device);
+			module.guest_hash  = program->first.hash;
+			module.spirv_words = static_cast<uint32_t>(spirv.size());
 			program->second.modules.push_back(std::move(module));
 			break;
 		}
@@ -445,7 +461,7 @@ PipelineCache::OpenSources(const std::filesystem::path& path, bool rebuild) {
 	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
 	std::vector<ModuleSource>    sources;
 	std::unordered_set<uint64_t> distinct;
-	size_t                       recorded = 0;
+	size_t                       recorded = 0, unreadable = 0;
 	if (usable) {
 		records = records.subspan(header.size());
 		for (auto remaining = records;; records = remaining) {
@@ -454,11 +470,17 @@ PipelineCache::OpenSources(const std::filesystem::path& path, bool rebuild) {
 			Reader reader {raw};
 			auto   type = Record::Module;
 			IoAll(reader, type);
-			const auto complete = [&] { return reader.ok && reader.bytes.empty(); };
+			// A whole record this build cannot read was written under another layout of what it
+			// holds. It is passed over, and the module is recorded again when the game uses it.
+			const auto complete = [&] {
+				const bool read = reader.ok && reader.bytes.empty();
+				unreadable += read ? 0 : 1;
+				return read;
+			};
 			if (type == Record::Source) {
 				ModuleSource source;
 				IoSource(reader, source);
-				if (!complete()) break;
+				if (!complete()) continue;
 				m_source_ids.insert(source.id);
 				// A module recorded again under a later build's id is the same source: skip the
 				// record type and the id.
@@ -468,23 +490,24 @@ PipelineCache::OpenSources(const std::filesystem::path& path, bool rebuild) {
 			} else if (type == Record::GraphicsPipeline) {
 				GraphicsPipelineKey key;
 				reader.Raw(&key, sizeof(key));
-				if (!complete()) break;
+				if (!complete()) continue;
 				m_source_records.insert(XXH3_64bits(raw.data(), raw.size()));
 				if (rebuild) m_graphics_pipelines.try_emplace(key);
 			} else if (type == Record::TessellationLayout) {
 				uint64_t                    key = 0;
 				ShaderTessellationInputInfo layout;
 				IoAll(reader, key, layout);
-				if (!complete()) break;
+				if (!complete()) continue;
 				m_source_records.insert(XXH3_64bits(raw.data(), raw.size()));
 				if (rebuild) m_tess_layouts.try_emplace(key, layout);
 			} else {
-				break;
+				unreadable++;
 			}
 		}
 	}
-	Log::WriteToConsoleAndLog(fmt::format("Shader cache: {} module sources on record, {} distinct\n",
-	                                      recorded, distinct.size()));
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader cache: {} module sources on record, {} distinct, {} records unreadable\n", recorded,
+	    distinct.size(), unreadable));
 	// A damaged record ends the store; the records before it stay.
 	m_sources.Open(path, header, usable ? bytes.size() - records.size() : 0);
 	return sources;
@@ -494,7 +517,7 @@ void PipelineCache::Rebuild(std::vector<ModuleSource>& sources) {
 	const auto start = std::chrono::steady_clock::now();
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: retranslating {} modules from their sources with {} threads\n",
-	    sources.size(), Common::ParallelThreads()));
+	    sources.size(), Common::AllThreads()));
 	std::vector<BuiltModule> built(sources.size());
 	std::atomic<size_t>      done {0};
 	Common::ParallelFor(sources.size(), [&](size_t i) {
@@ -502,7 +525,7 @@ void PipelineCache::Rebuild(std::vector<ModuleSource>& sources) {
 		if (const auto count = done.fetch_add(1) + 1; count % 250 == 0) {
 			std::printf("Shader cache: retranslated %zu of %zu\n", count, sources.size());
 		}
-	});
+	}, Common::AllThreads());
 	size_t kept = 0, renamed = 0;
 	for (size_t i = 0; i < sources.size(); i++) {
 		if (!built[i].built) continue;
