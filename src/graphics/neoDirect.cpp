@@ -335,7 +335,8 @@ void Trace(const std::string& line) {
 			for (size_t w = 0; w + 8 <= memory.size(); ++w) {
 				const auto format = (memory[w + 1] >> 20u) & 0x1ffu;
 				if ((memory[w + 3] >> 28u) == 9 && (memory[w + 1] >> 30u) == 3 && memory[w + 4] == 0 &&
-				    (format == 0x14 || format == 0x84 || format == 0x16 || format == 0x1d)) {
+				    (format == 0x14 || format == 0x84 || format == 0x16 || format == 0x1d || format == 0x32 || format == 0x38 || format == 0x5 ||
+				     format == 0x24)) {
 					std::array<uint32_t, 8> image {};
 					std::copy_n(memory.begin() + w, 8, image.begin());
 					if (std::ranges::find(found, image) == found.end()) {
