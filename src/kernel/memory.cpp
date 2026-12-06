@@ -1,5 +1,6 @@
 #include "kernel/memory.h"
 
+#include "common/ioStats.h"
 #include "common/assert.h"
 #include "common/hostMappings.h"
 #include "common/logging/log.h"
@@ -171,6 +172,25 @@ static std::atomic<uint64_t> g_test_free_range_visits {0};
 // callback or a guest memory access. Readers outside an operation take the state lock shared.
 static std::recursive_mutex g_memory_operation_mutex;
 static std::shared_mutex    g_memory_state_mutex;
+
+// Set on a thread that runs operations for another thread, which holds
+// g_memory_operation_mutex for it and waits.
+static thread_local bool t_operation_delegated = false;
+
+class AmmOperationLock final {
+public:
+	AmmOperationLock(): m_owned(!t_operation_delegated) {
+		if (m_owned) g_memory_operation_mutex.lock();
+	}
+	~AmmOperationLock() {
+		if (m_owned) g_memory_operation_mutex.unlock();
+	}
+	AmmOperationLock(const AmmOperationLock&)            = delete;
+	AmmOperationLock& operator=(const AmmOperationLock&) = delete;
+
+private:
+	bool m_owned;
+};
 
 #include "memoryAddressSpace.inc"
 
@@ -2051,13 +2071,13 @@ bool IsAmmMemoryRange(uint64_t vaddr, size_t size) {
 
 // A PRT range holds its addresses without physical memory; CPU access faults.
 int MapPrtMemory(uint64_t vaddr, size_t size) {
-	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	AmmOperationLock memory_operation_lock;
 	if (!IsAmmMemoryRange(vaddr, size)) return KERNEL_ERROR_EINVAL;
 	return ReplaceFixedRangeWithReserved(vaddr, size, VirtualRangeType::Prt);
 }
 
 int UnmapAmmMemory(uint64_t vaddr, size_t size) {
-	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	AmmOperationLock memory_operation_lock;
 	if (!IsAmmMemoryRange(vaddr, size)) return KERNEL_ERROR_EINVAL;
 
 	// AMM unmap accepts holes, including a completely unmapped range.
@@ -2065,6 +2085,20 @@ int UnmapAmmMemory(uint64_t vaddr, size_t size) {
 	g_virtual_ranges->QueryFragments(vaddr, size, &ranges);
 	UnmapMemoryOwners(ranges, [] {});
 	return OK;
+}
+
+void RunAmmBatch(const std::function<void()>& batch) {
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	if (g_gpu_resources == nullptr) {
+		batch();
+		return;
+	}
+	GetGpuResources().RunOnGpuThread([&batch] {
+		const bool nested     = t_operation_delegated;
+		t_operation_delegated = true;
+		batch();
+		t_operation_delegated = nested;
+	});
 }
 
 size_t KYTY_SYSV_ABI KernelGetDirectMemorySize() {
@@ -2453,8 +2487,12 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 		}
 		// Direct mappings must remain views of the single backing object. Anonymous fallbacks
 		// break aliasing and lose direct-memory contents when a range is unmapped and mapped again.
-		if (g_guest_address_space->MapBacking(target, len, direct_memory_start, mode,
-		                                      &shared_failure)) {
+		const auto t_backing = Common::IoStats::NowNs();
+		const bool backed    = g_guest_address_space->MapBacking(target, len, direct_memory_start,
+		                                                         mode, &shared_failure);
+		Common::IoStats::Add(Common::IoStats::Stat::MapBackingNs,
+		                     Common::IoStats::NowNs() - t_backing);
+		if (backed) {
 			out_addr = target;
 			// CanMapDirect and the target were validated under the operation lock.
 			EXIT_IF(!g_physical_memory->Map(out_addr, direct_memory_start, len));
@@ -2517,12 +2555,12 @@ int KYTY_SYSV_ABI KernelMapDirectMemory(void** addr, size_t len, int prot, int f
 int KYTY_SYSV_ABI KernelMapDirectMemory2(void** addr, size_t len, int type, int prot, int flags,
                                          int64_t direct_memory_start, size_t alignment) {
 	PRINT_NAME();
-	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	AmmOperationLock memory_operation_lock;
 	return MapDirectMemory(addr, len, prot, flags, direct_memory_start, alignment, "", type);
 }
 
 int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot, bool require_prt) {
-	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	AmmOperationLock memory_operation_lock;
 	constexpr uint64_t                    page_size = 0x4000;
 	if (!IsAmmMemoryRange(vaddr, size)) return KERNEL_ERROR_EINVAL;
 
@@ -2562,7 +2600,7 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot, bool req
 
 // Moves a mapped range onto PRT addresses; the pages keep their memory type.
 int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot) {
-	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	AmmOperationLock memory_operation_lock;
 	if (!IsAmmMemoryRange(prt_vaddr, size) || !IsAmmMemoryRange(old_vaddr, size)) {
 		return KERNEL_ERROR_EINVAL;
 	}

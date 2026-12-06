@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/eventQueue.h"
 
+#include <functional>
 #include <memory>
 #include <shared_mutex>
 #include <vector>
@@ -64,6 +65,9 @@ public:
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
+	// Runs the work on the GPU thread and waits for it. Unmaps it makes there release their
+	// ranges inline, with no rendering in between.
+	void               RunOnGpuThread(const std::function<void()>& work);
 	void               PrepareBda();
 	void               RunGarbageCollector();
 

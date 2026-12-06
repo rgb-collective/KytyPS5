@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -555,6 +556,7 @@ constexpr uint64_t AMM_UNMAP_RECORD_SIZE         = 0x20;
 constexpr uint64_t AMM_MAP_AS_PRT_RECORD_SIZE    = 0x0c;
 constexpr uint64_t AMM_PAGE_SIZE                 = 0x4000;
 constexpr int      AMM_MAP_FIXED                 = 0x10;
+constexpr int      AMM_BATCH_COMMANDS            = 256;
 constexpr int      AMM_USAGE_DIRECT              = 0;
 constexpr int      AMM_USAGE_AUTO                = 1;
 constexpr int      PROT_CPU_EXEC                 = 0x04;
@@ -1207,10 +1209,30 @@ private:
 			int      result       = OK;
 			uint32_t error_offset = 0;
 			if (submission.cursor < submission.commands.size()) {
-				const auto& command = submission.commands[submission.cursor++];
-				result              = ExecuteCommand(command, submission.submit_ns);
-				if (result != OK) {
-					error_offset = static_cast<uint32_t>(command.record_offset);
+				const auto execute = [&] {
+					const auto& command = submission.commands[submission.cursor++];
+					result              = ExecuteCommand(command, submission.submit_ns);
+					if (result != OK) {
+						error_offset = static_cast<uint32_t>(command.record_offset);
+					}
+				};
+				const auto is_amm = [&] {
+					return submission.cursor < submission.commands.size() &&
+					       std::holds_alternative<CommandBufferState::AmmMapCommand>(
+					           submission.commands[submission.cursor].data);
+				};
+				static const bool s_per_command = std::getenv("KYTY_AMM_PER_COMMAND") != nullptr;
+				if (is_amm() && !s_per_command) {
+					// A streaming batch holds hundreds of map and unmap commands, and each stops
+					// the GPU thread at least once. Run a stretch of them there in one stop,
+					// bounded so that rendering is not held up for long.
+					LibKernel::Memory::RunAmmBatch([&] {
+						for (int i = 0; i < AMM_BATCH_COMMANDS && result == OK && is_amm(); i++) {
+							execute();
+						}
+					});
+				} else {
+					execute();
 				}
 			}
 			const bool complete = result != OK || submission.cursor == submission.commands.size();

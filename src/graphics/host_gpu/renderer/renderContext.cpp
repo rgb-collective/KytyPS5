@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
+#include "common/ioStats.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/videoOut.h"
@@ -121,6 +122,11 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 }
 
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+	const auto t0 = Common::IoStats::NowNs();
+	struct Timer {
+		uint64_t start;
+		~Timer() { Common::IoStats::Add(Common::IoStats::Stat::GpuMapNs, Common::IoStats::NowNs() - start); }
+	} timer {t0};
 	std::lock_guard lock(m_mapped_ranges_mutex);
 	m_mapped_ranges.Add(vaddr, size);
 	m_buffer_cache.QueueBdaSync(vaddr, size);
@@ -132,7 +138,12 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	const auto unmap = [this, vaddr, size] {
+	using Common::IoStats::Stat;
+	const auto t_send = Common::IoStats::NowNs();
+	const auto unmap  = [this, vaddr, size, t_send] {
+		const auto t0 = Common::IoStats::NowNs();
+		Common::IoStats::Add(Stat::GpuUnmaps);
+		Common::IoStats::Add(Stat::GpuUnmapQueueNs, t0 - t_send);
 		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
 		// access a range with no cached data, so they must finish before it is unmapped.
 		if (m_command_scheduler.Active() &&
@@ -142,12 +153,16 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			const auto tick = m_command_scheduler.CurrentTick();
 			m_command_scheduler.Finish();
 			m_command_scheduler.WaitPriorityOperations(tick);
+			Common::IoStats::Add(Stat::GpuUnmapFinishes);
+			Common::IoStats::Add(Stat::GpuUnmapFinishNs, Common::IoStats::NowNs() - t0);
 		}
+		const auto t1 = Common::IoStats::NowNs();
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
 		std::lock_guard lock(m_mapped_ranges_mutex);
 		m_mapped_ranges.Subtract(vaddr, size);
+		Common::IoStats::Add(Stat::GpuUnmapRestNs, Common::IoStats::NowNs() - t1);
 	};
 	// Shutdown still owns the GPU while queued rendering drains, but its command lane no
 	// longer accepts external work. Use the guest GPU's state for the teardown route.
@@ -156,6 +171,17 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	m_gpu->SendCommandSync(unmap);
+}
+
+void RenderContext::RunOnGpuThread(const std::function<void()>& work) {
+	if (CommandScheduler::InDeferredOperation()) {
+		EXIT("unsupported GPU-thread work from an asynchronous GPU completion\n");
+	}
+	if (m_gpu == nullptr || m_gpu->IsStopping()) {
+		work();
+		return;
+	}
+	m_gpu->SendCommandSync([&work] { work(); });
 }
 
 void RenderContext::PrepareBda() {

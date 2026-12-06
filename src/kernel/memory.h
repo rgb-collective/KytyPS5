@@ -138,6 +138,10 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot, bool req
 int MapPrtMemory(uint64_t vaddr, size_t size);
 int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
+// Runs a batch of AMM operations on the GPU thread. Each operation that changes memory the GPU
+// has seen must stop the GPU thread to release it; running there, a whole batch costs one stop
+// and nothing renders between an operation's release and its unmap.
+void RunAmmBatch(const std::function<void()>& batch);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 // Copies a fully committed, host-readable guest range while its mappings are stable.
