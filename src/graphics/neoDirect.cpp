@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -498,8 +499,26 @@ void EnsureOpen() {
 		return;
 	}
 	std::array<char, 512> error {};
-	const auto&           node = Config::GetNeoRenderNode();
-	g.direct = neo_direct_open(node.empty() ? "/dev/dri/renderD129" : node.c_str(), error.data(), error.size());
+	// Render node numbers change between boots: without --neo-render-node, the first node the
+	// amdgpu driver serves is the one.
+	std::string node = Config::GetNeoRenderNode();
+	if (node.empty()) {
+		std::error_code failed;
+		for (const auto& entry : std::filesystem::directory_iterator("/sys/class/drm", failed)) {
+			const auto name   = entry.path().filename().string();
+			const auto driver = std::filesystem::read_symlink(entry.path() / "device" / "driver", failed);
+			if (name.starts_with("renderD") && !failed && driver.filename() == "amdgpu" &&
+			    (node.empty() || "/dev/dri/" + name < node)) {
+				node = "/dev/dri/" + name;
+			}
+			failed.clear();
+		}
+		if (node.empty()) {
+			StopNeoGuest("direct drive found no render node served by the amdgpu driver under /sys/class/drm");
+		}
+		Log("using {}", node);
+	}
+	g.direct = neo_direct_open(node.c_str(), error.data(), error.size());
 	if (g.direct == nullptr) {
 		StopNeoGuest(fmt::format("direct drive could not open the Radeon: {}", error.data()));
 	}
